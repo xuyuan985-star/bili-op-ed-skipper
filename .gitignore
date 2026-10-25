@@ -1,0 +1,16 @@
+# 本地预览图（tools/shot.mjs 生成，不入库）
+shots/
+
+# 打包产物
+*.zip
+_pkg/
+
+# 依赖与日志
+node_modules/
+*.log
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
