@@ -3,9 +3,12 @@
     python -B test/fingerprint_browser.py [解压的扩展目录]
     python -B test/fingerprint_browser.py --discover
     python -B test/fingerprint_browser.py --probe
+    python -B test/fingerprint_browser.py --prefix-test
 
 默认以首集手动标记做样本。--discover 不设任何标记，让前两集自动学出片头，
-再在第三集验证提前跳过。--probe 单独比较两次播放的同位指纹。
+再在第三集验证仅靠实时证据的跳转。--probe 单独比较两次播放的同位指纹。
+手动标记测试和短前缀测试会把当前合成视频的缩略图拼成 JPEG，经过真实后台和解码流程。
+--prefix-test 用首集完整标记检查仅共用前 6 秒或 8 秒时是否保留正文。
 
 影片只在临时目录生成。音频是变频带白噪声，画面是变化的灰度格子。
 两种信号分别测试，不访问站点，不需麦克风，不依赖外部媒体。
@@ -27,17 +30,31 @@ PAGE = """<!doctype html><meta charset="utf-8">
 <script>
   const video = document.querySelector('video');
   window.seeks = [];
+  window.nativeSeeks = [];
+  video.addEventListener('seeking', () => window.nativeSeeks.push(video.currentTime));
   window.player = {seek(to) {
     window.seeks.push({from:video.currentTime, to});
     video.currentTime = to;
   }};
 </script>"""
 
-SETUP = """async ({bvid, mode, train}) => {
+SETUP = """async ({bvid, mode, train, sheets}) => {
+  self.readSheets = [];
   const pages = [1, 2, 3].map(page => ({page, cid:100+page, duration:120}));
   self.fetch = async input => {
     const url = new URL(input);
+    if (url.origin === 'https://i0.hdslb.com') {
+      const cid = url.pathname.match(/^[/]bfs[/]videoshot[/]([0-9]+)[.]jpg$/)?.[1];
+      if (!sheets[cid]) throw Error('Unexpected sheet');
+      self.readSheets.push(Number(cid));
+      return new Response(Uint8Array.from(atob(sheets[cid]), c => c.charCodeAt(0)));
+    }
     if (url.origin !== 'https://api.bilibili.com') throw Error('Unexpected host');
+    const cid = url.searchParams.get('cid');
+    if (url.pathname === '/x/player/videoshot' && sheets[cid]) {
+      return Response.json({code:0, data:{bvid, cid, image:['//i0.hdslb.com/bfs/videoshot/'+cid+'.jpg'],
+        img_x_len:10, img_y_len:1, img_x_size:80, img_y_size:48, index:[0,0,4,8,12,16,20,24,28,32,36]}});
+    }
     const data = url.pathname === '/x/player/pagelist' ? pages :
       url.pathname === '/x/web-interface/view' ? {bvid, aid:1, pages} : null;
     if (!data) throw Error('Unexpected endpoint ' + url.pathname);
@@ -90,12 +107,12 @@ PROBE = """async ({url, intro}) => {
 }"""
 
 
-def media(kind, intro, folder):
+def media(kind, intro, folder, shared=22):
     """片头前静音黑场。片头后附加不同信号，用于确认重复片段已经结束。"""
     base = 'color=black:s=80x48:r=6:d=120'
     if kind == 'audio':
         phase = '12.9898*floor((pts/48000+.28)*1.3)+78.233*floor(8*log(b+1))'
-        phase += f'+if(gte(pts,1056000),{intro}*948.53,0)'
+        phase += f'+if(gte(pts,{shared*48000}),{intro}*948.53,0)'
         gain = f'(0.001+gt(mod(abs(43758.5453*sin({phase})),1),0.52))'
         noise = ('anoisesrc=a=0.18:c=white:r=48000:d=30:seed=96,'
                  f"afftfilt=real='re*{gain}':imag='im*{gain}':win_size=2048:overlap=0.5,"
@@ -103,7 +120,7 @@ def media(kind, intro, folder):
         audio = ['-f', 'lavfi', '-i', noise, '-c:a', 'libopus', '-b:a', '64k']
     else:
         phase = f'12.9898*floor((T-{intro}+.2)*1.6)+78.233*floor(X/8)+34.19*floor(Y/6)'
-        phase += f'+if(gte(T,{intro+22}),{intro}*948.53,0)'
+        phase += f'+if(gte(T,{intro+shared}),{intro}*948.53,0)'
         base += (f",geq=lum='if(between(T,{intro},{intro+29.99}),"
                  f"25+200*mod(abs(43758.5453*sin({phase})),1),16)':cb=128:cr=128")
         audio = ['-an']
@@ -113,6 +130,15 @@ def media(kind, intro, folder):
         '-c:v', 'libvpx', '-g', '6', '-threads', '1', str(path),
     ], check=True, timeout=120)
     return base64.b64encode(path.read_bytes()).decode('ascii')
+
+
+def preview_sheet(path):
+    data = subprocess.run([
+        'ffmpeg', '-v', 'error', '-nostdin', '-i', str(path),
+        '-vf', "select='not(mod(n,24))',tile=10x1", '-frames:v', '1',
+        '-f', 'image2pipe', '-c:v', 'mjpeg', '-q:v', '2', '-',
+    ], check=True, capture_output=True, timeout=30).stdout
+    return base64.b64encode(data).decode('ascii')
 
 
 def offline(route):
@@ -135,7 +161,7 @@ def play(page, part, data):
 
 def probe(page, worker, kind, clips):
     hashes = []
-    for part, (start, data) in enumerate(clips, 1):
+    for part, (start, data, _) in enumerate(clips, 1):
         play(page, part, data)
         rows = worker.evaluate(PROBE, dict(url=page.url, intro=start))
         page.evaluate("document.querySelector('video').pause()")
@@ -159,16 +185,16 @@ def snapshot(worker, page, cid):
     }""", dict(url=page.url, cid=cid))
 
 
-def playback(page, worker, kind, clips, discover):
+def playback(page, worker, kind, clips, discover, prefix_test):
     previous = {}
-    for part, (intro, data) in enumerate(clips, 1):
+    for part, (intro, data, shared) in enumerate(clips, 1):
         # 只有带手动标记的第一集需要关闭自动跳过，以便采集到完整样本。
         worker.evaluate('(value) => chrome.storage.sync.set({autoSkipOp:value})', discover or part > 1)
         play(page, part, data)
-        last = part == len(clips)
+        expect_jump = not prefix_test and part == len(clips)
         page.wait_for_function(
             "() => window.seeks.length || document.querySelector('video').currentTime >= " +
-            str(intro + (21 if last else 27)), timeout=65000)
+            str(intro + (21 if expect_jump else 27)), timeout=65000)
         page.evaluate("document.querySelector('video').pause()")
         calls = page.evaluate('window.seeks')
         status = snapshot(worker, page, 100 + part)
@@ -176,7 +202,7 @@ def playback(page, worker, kind, clips, discover):
         rows = clip.get('rows', [])
         active = 1 if kind == 'audio' else 2
         assert clip.get('group') == 'video:1', status
-        assert len(rows) >= (8 if last else 36), status
+        assert len(rows) >= (8 if expect_jump else 36), status
         assert all(row[active] is not None and row[3-active] is None for row in rows), rows
         # 给出相同媒体位置的实测位差，用于区分低帧率错位、漏采样和跳转失败。
         current = {r[0] - 2 * intro: r[active] for r in rows if 0 <= r[0] - 2 * intro < 44}
@@ -184,23 +210,43 @@ def playback(page, worker, kind, clips, discover):
             overlap = sorted(current.keys() & previous.keys())
             errors = [(current[b] ^ previous[b]).bit_count() for b in overlap]
             print(f'{kind} aligned bit distances ({len(errors)} bins): {errors}', flush=True)
-        previous = current
+            if prefix_test:
+                # 检查测试输入。防止采样失败或样本根本不同而出现虚假的「未误跳」。
+                limit = 7 if kind == 'audio' else 5
+                matches = sum(d <= limit for b, d in zip(overlap, errors) if b < 2 * shared)
+                different = sum(d >= 9 for b, d in zip(overlap, errors) if b >= 2 * shared + 2)
+                assert matches >= 9 and different >= 12, (part, shared, matches, different, errors)
+        # 共用前缀的两集均须与标记长片头的首集对照。
+        if not prefix_test or part == 1:
+            previous = current
         segments = status['state']['segments']
         assert not any(s['type'] == 'ed' for s in segments), segments
-        if last:
+        if expect_jump:
             expected = 'audio' if kind == 'audio' else 'visual'
             assert any(s['type'] == 'op' and s['src'] == expected for s in segments), status
             assert len(calls) == 1, (calls, status)
             call = calls[0]
             assert intro + 3.8 <= call['from'] < intro + 20, call
-            # 低帧率测试画面是清晰、逐格重现的信号，应命中短窗口。
             if kind == 'video':
-                assert call['from'] < intro + 6, call
+                if discover:
+                    assert intro + 8 <= call['from'] < intro + 11.5, call
+                else:
+                    assert call['from'] < intro + 6, call
             assert abs(call['to'] - intro - 22) <= 1, call
             assert abs(page.evaluate("document.querySelector('video').currentTime") - call['to']) < 1, call
             print(f'PASS {kind} episode {part}, jump from {call["from"]:.2f} to {call["to"]:.2f}s', flush=True)
         else:
             assert not calls, calls
+            if prefix_test:
+                native_seeks = page.evaluate('window.nativeSeeks')
+                assert not native_seeks, native_seeks
+                if part == 1:
+                    assert any(s['src'] == 'manual' and s['from'] == 5 and s['to'] == 27
+                               for s in segments), segments
+                else:
+                    assert not any(s['src'] in ('audio', 'visual') for s in segments), segments
+                    print(f'PASS {kind} episode {part}, {shared}s prefix, body preserved', flush=True)
+                    continue
             if discover and part == 2:
                 assert len(clip['learned']) == 1, status
                 op = clip['learned'][0]
@@ -221,14 +267,19 @@ def check(pw, root, folder, kind, clips, args):
         ctx.set_default_timeout(15000)
         ctx.route('**/*', offline)
         worker = next(iter(ctx.service_workers), None) or ctx.wait_for_event('serviceworker')
-        worker.evaluate(SETUP, dict(bvid=BVID, mode='off' if args.probe else 'auto', train=not (args.discover or args.probe)))
+        train = not (args.discover or args.probe)
+        sheets = {str(100+i): preview_sheet(folder / f'video-{intro}.webm')
+                  for i, (intro, _, _) in enumerate(clips, 1) if kind == 'video' and train and i > 1}
+        worker.evaluate(SETUP, dict(bvid=BVID, mode='off' if args.probe else 'auto', train=train, sheets=sheets))
         page = ctx.new_page()
         failures = []
         page.on('pageerror', lambda error: failures.append(str(error)))
         if args.probe:
             probe(page, worker, kind, clips)
         else:
-            playback(page, worker, kind, clips, args.discover)
+            playback(page, worker, kind, clips, args.discover, args.prefix_test)
+        if sheets:
+            assert worker.evaluate('self.readSheets') == list(map(int, sheets)), '预览图读取次数或分 P 错误'
         assert not failures, failures
         page.close()
 
@@ -239,6 +290,7 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--discover', action='store_true', help='无需手动标记，连续测试三集')
     mode.add_argument('--probe', action='store_true', help='只验证两次实播指纹的一致性')
+    mode.add_argument('--prefix-test', action='store_true', help='验证共用 6 或 8 秒片头后不会跳过正文')
     parser.add_argument('--kind', choices=['audio', 'video'], help='仅测单一信号')
     args = parser.parse_args()
     root = args.extension.resolve()
@@ -247,8 +299,9 @@ def main():
     with TemporaryDirectory() as tmp:
         folder = Path(tmp)
         for kind in ([args.kind] if args.kind else ['audio', 'video']):
-            starts = (5, 8, 3) if args.discover else (5, 8)
-            clips = [(start, media(kind, start, folder)) for start in starts]
+            starts = (5, 8, 3) if args.discover or args.prefix_test else (5, 8)
+            lengths = (22, 6, 8) if args.prefix_test else (22,) * len(starts)
+            clips = [(start, media(kind, start, folder, shared), shared) for start, shared in zip(starts, lengths)]
             with sync_playwright() as pw:
                 check(pw, root, folder, kind, clips, args)
 

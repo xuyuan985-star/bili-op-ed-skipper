@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "B站 OP/ED 跳过助手",
-  "version": "1.6.0",
+  "version": "1.6.1",
   "description": "自动或手动跳过哔哩哔哩视频的片头(OP)与片尾(ED)：番剧/影视读取官方分段数据，普通视频支持章节识别、跨集音频和画面匹配及手动标记。",
   "minimum_chrome_version": "111",
   "icons": {

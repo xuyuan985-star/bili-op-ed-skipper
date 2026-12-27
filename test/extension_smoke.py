@@ -269,6 +269,14 @@ def check(context, native, screenshots):
         fp_mode.select_option(setting)
         popup.wait_for_function("async m => (await chrome.storage.sync.get('ugcFingerprint')).ugcFingerprint === m",
                                 arg=setting)
+        preview = popup.locator('#ugcPreview')
+        if setting == 'auto':
+            expect(preview).to_be_visible()
+            expect(preview).to_be_checked()
+            preview.uncheck()
+            popup.wait_for_function("async () => (await chrome.storage.sync.get('ugcPreview')).ugcPreview === false")
+        else:
+            expect(preview).to_be_hidden()
     popup.reload()
     expect(fp_mode).to_have_value('suggest')
     worker.evaluate('''async () => chrome.storage.local.set({

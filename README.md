@@ -1,6 +1,6 @@
 # B站 OP/ED 跳过助手
 
-适用于 Edge 和 Chromium 111 及以上版本的 Manifest V3 扩展。当前版本 **1.6.0**。[整合内容与离线验收](docs/整合验收-1.6.0.md)
+适用于 Edge 和 Chromium 111 及以上版本的 Manifest V3 扩展。当前版本 **1.6.1**。[短开场防误跳与 46 集回放](docs/无章节实测-1.6.1.md)
 
 - 番剧和影视默认读取官方片头、片尾时间。某一段缺失时，单独查询备用数据。
 - 普通投稿可用章节，也可用音频和画面识别跨集重复段。章节默认仅提示，跨集学习默认关闭。
@@ -8,7 +8,7 @@
 
 ## 安装与升级
 
-1. 解压扩展包，或者直接使用本仓库目录。
+1. 直接使用本仓库目录，保留原有目录结构。
 2. 打开 `edge://extensions/`，开启开发人员模式。点击「加载解压缩的扩展」，选择含有 `manifest.json` 的文件夹。
 3. 打开 B 站视频或番剧页，在页面右下角查看浮窗。如果标签页已经打开，扩展会尝试补注入。若未出现面板，可点击弹窗里的「重新识别」。
 
@@ -32,10 +32,10 @@
 
 1. 同一合集或同一投稿的不同分 P 会自动归组。若是独立投稿，请分别在各自页面填写相同的「系列名」，点「保存」后再播放。
 2. 不手动标记时，先完整播放前两集的重复片段和紧接着的几秒内容。第二集匹配出边界，第三集起可以边播放边识别。如果第一集播放时已经点过「OP 起」「OP 止」或相应 ED 按钮，第二集就能尝试提前识别。
-3. 快速模式在强匹配时约 4 秒就能触发，画面变化少或丢帧时可能更慢。开头几秒相同、正文各不相同的系列请选「学习并提示」或「延长确认」。后者观察约 9 秒或更久，可能跳不了短片头。两种自动模式仍受总开关、OP/ED 开关和延时设置控制。
+3. 快速模式默认开启「用进度条预览图核对片头」。当前分 P 的开场与历史模板对齐、后续缩略图也吻合时，约 4 秒可跳。关闭此选项、取不到图或证据不足时，需等到第 8 秒之后仍然匹配。很短的片头可能已接近播完。「延长确认」只用实时信号，通常至少观察约 9 秒。两种自动模式都受总开关、OP/ED 开关和延时设置控制。
 4. 若已设置固定秒数，请先设为 0，避免片段开头被直接跳过而收不到足够样本。片尾若选「切下一集」，将按该动作执行。想保留片尾后的彩蛋请选择「跳到结束」。
 
-本版只比较实际播放过的首尾内容。未分组的单条投稿、过短的片段、静态画面、播放器限制采样等情况可能没有结果。详情见[跨集识别原理与限制](docs/跨集指纹.md)和[46 集无章节投稿实测](docs/无章节实测-1.5.2.md)。
+学习只用实际播放过的首尾内容，预览图仅用来核实已知片头。系列里经常出现相同的长开场、随后才分岔时，建议用「学习并提示」。未分组的单条投稿、过短的片段、静态画面、播放器限制采样等情况可能没有结果。详情见[跨集识别原理与限制](docs/跨集指纹.md)和[46 集无章节投稿实测](docs/无章节实测-1.6.1.md)。
 
 ## 怎么用
 
@@ -74,6 +74,7 @@
 | `lib/parse.js`、`lib/rules.js` | 解析地址，区分导航、单集和整季，验证章节、区间及优先级 |
 | `lib/bili-api.js` | 按集号或当前分 P 精确定位，合并并发请求。成功结果缓存最长 10 分钟，错误或部分失败不缓存 |
 | `lib/fingerprint.js`、`content/sampler.js`、`content/learning.js` | 计算频谱和画面特征，对齐跨集时间轴，发现重复段并识别历史模板 |
+| `lib/preview.js` | 匿名读取当前分 P 的首张进度条图集，在后台提取临时画面指纹 |
 | `lib/fingerprint-store.js` | 串行合并各标签页的本地指纹，限制容量并清理过期数据 |
 | `lib/marks.js`、`lib/mark-store.js` | 校验导入数据，排队合并不同标签页的标记修改，拒绝过期覆盖 |
 | `content/content.js` | 处理导航、存储、热键和播放器事件，丢弃过期响应 |
@@ -95,30 +96,37 @@ npm run check
 npm run check:files
 npm test
 node test/edge-cases.mjs
+node test/prefix-bench.mjs
+node test/prefix-bench.mjs --preview
 node test/speed-bench.mjs --trials 24
 node test/speed-bench.mjs --cautious --trials 24
 python -m pip install "playwright>=1.49"
 python -m playwright install chromium
 python -B test/regression.py
 python -B test/regression.py --edge
-python -B tools/package.py
-python -B test/extension_smoke.py --native _pkg/bili-op-ed-skipper-1.6.0
-python -B test/fingerprint_browser.py --discover _pkg/bili-op-ed-skipper-1.6.0
-python -B test/fingerprint_browser.py _pkg/bili-op-ed-skipper-1.6.0
+python -B test/extension_smoke.py --native
+python -B test/fingerprint_browser.py --discover
+python -B test/fingerprint_browser.py --prefix-test
+python -B test/fingerprint_browser.py
 ~~~
 
 `tools/package.py` 在 `_pkg/` 生成可加载目录和 ZIP，校验每个文件与源码一致。扩展测试在临时 Chromium 配置中加载实际扩展，检查跨世界通信、弹窗设置、补注入和原生播放。没有 FFmpeg 时可省略 `--native`。`npm run test:online` 和历史 `test/e2e*.mjs` 会连接外网，未纳入默认回归。
 
-使用 `python -B test/extension_smoke.py --native --screenshots _pkg/ui-1.6.0 _pkg/bili-op-ed-skipper-1.6.0` 可生成三个页签、紧凑浮窗及展开态的离线预览。联网调试工具按扩展名、版本和弹窗路径定位本扩展，每次使用独立配置和端口。
+使用 `python -B test/extension_smoke.py --native --screenshots _pkg/ui-1.6.1` 可生成三个页签、紧凑浮窗及展开态的离线预览。联网调试工具按扩展名、版本和弹窗路径定位本扩展，每次使用独立配置和端口。
 
 `npm run check:files` 检查工作区文件，拦截打包产物、非图标图片、超大文件和部分疑似密钥。用 `node tools/prepush-check.mjs --staged` 检查 Git 暂存区。若要在当前仓库提交前自动执行，可在确认没有其他钩子配置后运行 `git config --local core.hooksPath .githooks`。
 
 ## 隐私
 
-预取只读取分段、章节等元数据，遵守章节开关，不预加载音视频流。扩展的数据查询仅发往 `api.bilibili.com`。番剧和分 P 列表请求可携带浏览器现有登录态，章节和合集查询不携带 Cookie。开启跨集识别后，扩展在本地分析正在播放的音轨与画面，不访问麦克风，不另行下载媒体。只保存半秒时间格、粗粒度指纹、分组和边界等元数据，不存储原始图像或录音，不上传指纹。手动标记与单视频禁用状态存于 `chrome.storage.local`，设置通过 `chrome.storage.sync` 同步。跨集识别开关会同步，系列名和指纹仅保存在当前浏览器。弹窗中可关闭学习并清空指纹。
+预取只读取分段、章节等元数据，遵守章节开关，不预加载音视频流。元数据查询发往 `api.bilibili.com`。番剧和分 P 列表请求可携带浏览器现有登录态，章节和合集查询不携带 Cookie。
+
+快速模式有可用的历史画面模板且需识别片头时，可并行查询当前视频的进度条索引，并从 `bimp.hdslb.com` 或 `i0.hdslb.com` 读取首张缩略图集。两次请求都不带 Cookie 或来源页。图片只在内存中处理，临时特征不写进学习库。关闭「用进度条预览图核对片头」可停用这些请求。跨集识别默认关闭，已在用快速模式的用户升级后此选项默认开启。
+
+扩展在本地分析正在播放的音轨与画面，不访问麦克风，不额外下载音视频流。只保存半秒时间格、粗粒度指纹、分组和边界等元数据，不存储原始图像或录音，不上传指纹。手动标记与单视频禁用状态存于 `chrome.storage.local`，设置通过 `chrome.storage.sync` 同步。跨集识别开关会同步，系列名和指纹仅保存在当前浏览器。弹窗中可关闭学习并清空指纹。
 
 ## 更新记录
 
+- **1.6.1** 快速模式交叉核对开场和后段预览，减少仅共用前几秒引起的正文误跳。改进快切画面、分段字幕和加载期间拖动的处理。[回放结果](docs/无章节实测-1.6.1.md)
 - **1.6.0** 整合分页弹窗、紧凑浮窗、拖动复位、全屏与小窗适配、标记导入、多 P 规则、列表选集和相邻剧集预取。番剧元数据请求共享 8 秒预算，遇到登录或验证页会提示处理。保留 1.5.2 的本地识别和跳转撤销。
 
 - **1.5.2** 片尾可从结束位置反向对齐两集字幕，片头可用另一集补充证据。阻止共用配乐、短循环和过长模板引起的部分误跳，自动跳转后 8 秒内可撤销。[实测记录](docs/无章节实测-1.5.2.md)

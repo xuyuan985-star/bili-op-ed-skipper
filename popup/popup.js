@@ -6,7 +6,7 @@
   const M = globalThis.BiliOpedMarks;
   const $ = (id) => document.getElementById(id);
   const switches = ['enabled', 'autoSkipOp', 'autoSkipEd', 'preferManual', 'showPanel', 'showToast',
-    'autoCollapseFullscreen', 'hideInMini', 'prefetchNext', 'panelCollapsed'];
+    'autoCollapseFullscreen', 'hideInMini', 'prefetchNext', 'panelCollapsed', 'ugcPreview'];
   const numbers = ['delaySec', 'fixedOpSec', 'fixedEdSec'];
   const modes = ['edAction', 'ugcChapters', 'ugcFingerprint'];
 
@@ -156,6 +156,7 @@
       message('fp-note', '');
     }
     $('fp-group').hidden = !id;
+    $('preview-option').hidden = $('ugcFingerprint').value !== 'auto';
     const waiting = !id ? '在普通投稿页播放时开始学习' : state.disabled || !$('enabled').checked ?
       '已暂停学习' : state.duration && state.duration < 60 ? '不足 60 秒的投稿不参与学习' :
         state.error || '等待播放和可用的音视频信号';

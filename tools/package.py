@@ -11,7 +11,7 @@ NAME = 'bili-op-ed-skipper-' + MANIFEST['version']
 def main():
     files = {
         'manifest.json', MANIFEST['background']['service_worker'],
-        MANIFEST['action']['default_popup'], 'popup/popup.js', 'lib/marks.js', 'lib/mark-store.js', 'popup/popup.css', 'lib/bili-api.js', 'lib/fingerprint-store.js',
+        MANIFEST['action']['default_popup'], 'popup/popup.js', 'lib/marks.js', 'lib/mark-store.js', 'popup/popup.css', 'lib/bili-api.js', 'lib/preview.js', 'lib/fingerprint-store.js',
         *MANIFEST['icons'].values(), *MANIFEST['action']['default_icon'].values(),
         *(path for script in MANIFEST['content_scripts'] for path in script['js']),
     }

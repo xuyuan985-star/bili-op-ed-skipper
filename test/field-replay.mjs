@@ -1,5 +1,5 @@
 // 从仓库根目录运行 node test/field-replay.mjs _pkg/field [_pkg/bili-op-ed-skipper-1.5.1/lib/fingerprint.js]
-// 仅使用半秒格的画面指纹。人工标注只在播放完成之后计分，不传给匹配器。
+// 只用画面指纹。标注用于事后评分，或在 --splice 中构造反例，均不传给匹配器。
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -9,7 +9,11 @@ import '../lib/parse.js';
 import '../lib/rules.js';
 import '../content/engine.js';
 
-const [directory = '_pkg/field', previous] = process.argv.slice(2);
+const args = process.argv.slice(2);
+const [directory = '_pkg/field', previous] = args.filter(arg => !arg.startsWith('--'));
+// 预览只从独立来源传入。本集尚未播放的 rows 绝不能用于提前判断。
+const previews = args.includes('--preview-stdin') ? JSON.parse(readFileSync(0, 'utf8')) : {};
+const readonly = args.includes('--read-only');
 const read = (name) => JSON.parse(readFileSync(join(directory, name + '.json'), 'utf8'));
 // [cid, 片头起点、终点, 片尾距自然结束的时长]，单位为秒。null 为无独立片头或片尾。
 const labels = {
@@ -55,12 +59,13 @@ const store = async (msg) => {
   return response;
 };
 
-async function playback(Matcher, clip, mode) {
+async function playback(Matcher, clip, mode, { save = true, frames = previews[clip.name] } = {}) {
   const { cid, key, duration, rows } = clip;
   const group = 'custom:' + clip.group;
   const request = { group, cid, duration, key };
   const { history, epoch } = await store({ action: 'load', ...request });
   const matcher = new Matcher({ ...request, history, cautious: mode === 'cautious' });
+  if (mode === 'auto' && matcher.needsPreview?.()) matcher.setPreview(frames);
   const settings = { ...globalThis.BiliOpedParse.SETTINGS_DEFAULTS, ugcFingerprint: mode, ugcChapters: 'off' };
   const video = { duration, currentTime: 0, readyState: 4, currentSrc: key, ended: false };
   const watched = [], fingerprints = [], seeks = [];
@@ -92,7 +97,7 @@ async function playback(Matcher, clip, mode) {
   video.ended = true;
   step(matcher.ended());
   const learned = fingerprints.filter((f) => !f.predicted);
-  await store({ action: 'save', ...request, epoch, rows: watched, learned });
+  if (save) await store({ action: 'save', ...request, epoch, rows: watched, learned });
   return { seeks, fingerprints };
 }
 
@@ -121,11 +126,30 @@ function counts(windows) {
   };
 }
 
+// 从同一集的真实指纹中剪掉片头后半段，紧接本集正文。预览图同步剪切，不能偷看原片头。
+// 每个变体都从原有历史独立播放，不写回，也不会改变下一集的训练样本。
+async function testPrefixes(Matcher, clip, mode, [from, to]) {
+  const probes = [];
+  for (const length of [4, 6, 8]) {
+    const cut = from + length;
+    if (cut >= to) continue;
+    const shift = to - cut;
+    const shorten = (rows, factor) => rows.filter(([i]) => i < cut * factor || i >= to * factor)
+      .map(([i, ...values]) => [i >= to * factor ? i - shift * factor : i, ...values]);
+    const rows = shorten(clip.rows, 2).filter(([i]) => i / 2 <= to + 12);
+    const frames = shorten(previews[clip.name] || [], 1);
+    const { seeks } = await playback(Matcher, { ...clip, duration: clip.duration - shift, rows }, mode, { save: false, frames });
+    const jump = seeks.find(s => s.type === 'op');
+    probes.push({ name: clip.name, length, cut, jump, wrong: !!jump && (jump.at < from || jump.target > cut) });
+  }
+  return probes;
+}
+
 async function evaluate(file, mode) {
   await store({ action: 'clear' });
   const context = {};
   runInNewContext(readFileSync(file, 'utf8'), context, { filename: file });
-  const results = [];
+  const results = [], probes = [];
   for (const [group, episodes] of Object.entries(labels)) {
     for (const [i, [cid, op, tail]] of episodes.entries()) {
       const name = group + '-' + (i + 1);
@@ -136,6 +160,9 @@ async function evaluate(file, mode) {
       assert.equal(clip.chapters, 0);
       assert.ok(clip.rows.length && clip.rows.every((r, j) =>
         r[1] === null && r[2] != null && (!j || r[0] > clip.rows[j - 1][0])));
+      if (args.includes('--splice') && op && i >= 2) {
+        probes.push(...await testPrefixes(context.BiliOpedFingerprint.Matcher, clip, mode, op));
+      }
       const playbackResult = await playback(context.BiliOpedFingerprint.Matcher, clip, mode);
       const ed = tail ? [clip.duration - tail, clip.duration] : null;
       results.push({ name, group, url: clip.url, cid, duration: clip.duration, warm: i >= 2, holdout: i >= 9,
@@ -147,18 +174,20 @@ async function evaluate(file, mode) {
     total: counts(items.flatMap((x) => [x.op, x.ed])),
   });
   const all = summary(results), warm = summary(results.filter((x) => x.warm));
-  console.log(file, mode, JSON.stringify(warm), 'all', JSON.stringify(all.total));
+  if (!readonly) console.log(file, mode, JSON.stringify(warm), 'all', JSON.stringify(all.total));
   for (const { name, op, ed } of results) for (const r of [op, ed]) {
-    if (r.jump || r.match) console.log(name, r.match.type, r.outcome, r.jump?.at, r.jump?.target,
+    if (!readonly && (r.jump || r.match)) console.log(name, r.match.type, r.outcome, r.jump?.at, r.jump?.target,
       r.match.from, r.match.to, r.delay?.toFixed(2));
   }
   const calibration = summary(results.filter((x) => x.warm && !x.holdout));
   const holdout = summary(results.filter((x) => x.holdout));
-  return { file, mode, all, warm, calibration, holdout, results };
+  if (!readonly && probes.length) console.log('剪短片头后误跳', probes.filter(p => p.wrong).length, '/', probes.length);
+  return { file, mode, all, warm, calibration, holdout, results, probes };
 }
 
 const reports = [];
 if (previous) reports.push(await evaluate(previous, 'auto'));
-for (const mode of ['auto', 'cautious']) reports.push(await evaluate('lib/fingerprint.js', mode));
+for (const mode of args.includes('--fast-only') ? ['auto'] : ['auto', 'cautious']) reports.push(await evaluate('lib/fingerprint.js', mode));
 const version = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8')).version;
-writeFileSync(join(directory, 'results-' + version.replaceAll('.', '') + '.json'), JSON.stringify(reports, null, 2) + '\n');
+if (readonly) console.log(JSON.stringify(reports));
+else writeFileSync(join(directory, 'results-' + version.replaceAll('.', '') + '.json'), JSON.stringify(reports, null, 2) + '\n');

@@ -157,7 +157,7 @@ test('启用提示只展示候选，人工和明确章节优先于自动指纹',
   assert.equal(video.currentTime, 44);
 });
 
-function harness(t, alias, history = [], load = { ok: true, epoch: 3, history }) {
+function harness(t, alias, history = [], load = { ok: true, epoch: 3, history }, options = {}) {
   const calls = [], updates = [];
   const before = globalThis.BiliOpedSampler;
   globalThis.BiliOpedSampler = class {
@@ -173,8 +173,10 @@ function harness(t, alias, history = [], load = { ok: true, epoch: 3, history })
     lookup: async (msg) => {
       calls.push(msg);
       if (msg.cmd === 'getVideoGroup') return { ok: false };
+      if (msg.cmd === 'getPreview') return options.response;
       return msg.action === 'load' ? load : { ok: true };
     },
+    preview: options.preview, cautious: options.cautious,
   });
   return { learner, calls, updates, video, leave: () => { live = false; } };
 }
@@ -247,17 +249,18 @@ test('存储失败时释放采样器，不再采集且不干扰播放', async (t
 });
 
 for (const channel of [1, 2]) {
-  test('有边界的强匹配至少需要观察九个时间格，延长确认拒绝共用六秒后分岔的片段 · ' + channel, () => {
+  test('没预览图时核实第八秒之后的内容，两种模式都拒绝短前缀 · ' + channel, () => {
     const a = episode(1, 0, channel);
     const marks = { [key]: { op: { from: 0, to: 36 } } };
     const check = (b, cautious) => play(new Matcher({ ...b, marks, history: [a], cautious }), b);
     const b = episode(2, 12, channel);
-    assert.equal(check(b, false).observed, 16);
+    assert.equal(check(b, false).observed, 20.5);
     assert.equal(check(b, true).observed, 20.5);
-    const partial = episode(2, 12, channel, 6);
-    assert.equal(check(partial, true), null);
-    const tooShort = episode(2, 12, channel, 4);
-    assert.equal(check(tooShort, false), null);
+    for (const span of [4, 6, 8]) {
+      const partial = episode(2, 12, channel, span);
+      assert.equal(check(partial, false), null);
+      assert.equal(check(partial, true), null);
+    }
   });
 }
 
@@ -305,8 +308,12 @@ test('高动态镜头允许零散缺帧，但不能跨过用户拖动累计证�
   const marks = { [key]: { op: { from: 0, to: 36 } } };
   b.rows = b.rows.filter(([i]) => i < 16 && ![1, 3, 6, 9, 12].includes(i));
   for (const row of b.rows) row[2] = a.rows[row[0]][2];
-  assert.ok(play(session(b, [a], marks), b)?.predicted);
+  assert.equal(play(session(b, [a], marks), b), null);
+  const checked = session(b, [a], marks);
+  checked.setPreview([[24, pattern(48)]]);
+  assert.ok(play(checked, b)?.predicted);
   const m = session(b, [a], marks);
+  m.setPreview([[24, pattern(48)]]);
   for (const row of b.rows) {
     if (row[0] === 8) m.interrupt();
     assert.equal(m.push(row), null);
@@ -366,8 +373,8 @@ test('不同讲解画面共用音轨时禁止只凭音频跳转，画面不可�
 test('快切镜头的错帧要由另一集独立佐证，不能用同一个 cid 投两票', () => {
   const a = episode(1, 0, 2), b = episode(2, 0, 2), c = episode(3, 0, 2);
   const marks = { [a.key]: { op: { from: 0, to: 36 } } };
-  for (const i of [1, 6]) a.rows[i][2] = (a.rows[i][2] ^ 0xcccccccc) >>> 0;
-  c.rows = c.rows.slice(0, 9);
+  for (const i of [1, 6, 9, 10, 13, 15]) a.rows[i][2] = (a.rows[i][2] ^ 0xcccccccc) >>> 0;
+  c.rows = c.rows.slice(0, 18);
   assert.equal(play(session(c, [a, { ...b, cid: a.cid }], marks), c), null);
   assert.equal(play(session(c, [a, b], marks), c)?.to, 36);
   assert.equal(play(new Matcher({ ...c, history: [a, b], marks, cautious: true }), c), null);
@@ -411,5 +418,136 @@ test('静止尾卡、共同片尾前的同一短循环、明确的人工片尾�
       if (row[0] >= 1128) row[2] = pattern(row[0] % period);
     }
     assert.equal(play(session(c, [a, b]), c), null);
+  }
+});
+
+test('快速模式用后段预览核实同一偏移，不能用开头、终点或正文当证据', () => {
+  const a = episode(1, 0, 2), b = episode(2, 12, 2);
+  const marks = { [key]: { op: { from: 0, to: 36 } } };
+  const check = (frames, clip = b) => {
+    const matcher = session(clip, [a], marks);
+    assert.ok(matcher.needsPreview());
+    matcher.setPreview(frames);
+    return play(matcher, clip);
+  };
+  assert.equal(check([[32, pattern(40)]]).observed, 16);
+  assert.equal(check([[18, pattern(12)], [48, a.rows[72][2]], [49, a.rows[74][2]]]).observed, 20.5);
+  assert.equal(check([[47.5, a.rows[72][2]]]).observed, 20.5);
+  assert.equal(check([[NaN, 2], [32, -1], [32, 2 ** 32], null]).observed, 20.5);
+  assert.equal(check([[32, pattern(40)]], episode(2, 12, 2, 36, 600)), null);
+  const short = episode(2, 12, 2, 6);
+  assert.equal(check([[28, pattern(32)], [32, pattern(799)], [36, pattern(851)], [40, pattern(953)]], short), null);
+  assert.equal(session(b, [a]).needsPreview(), false);
+  assert.equal(new Matcher({ ...b, history: [a], marks, cautious: true }).needsPreview(), false);
+});
+
+test('开场从旧模板中途开始、分岔后偶尔命中一格，都不足以跳到长片头终点', () => {
+  for (const ch of [1, 2]) {
+    const a = episode(1, 0, ch);
+    const marks = { [key]: { op: { from: 0, to: 36 } } };
+    const b = episode(2, 12, ch, 6);
+    for (let k = 0; k < 12; k++) b.rows[16 + k][ch] = a.rows[8 + k][ch];
+    assert.equal(play(session(b, [a], marks), b), null);
+    const c = episode(3, 0, ch, 8);
+    c.rows[17][ch] = a.rows[17][ch];
+    assert.equal(play(session(c, [a], marks), c), null);
+  }
+});
+
+test('重复开场画面配不同解说时，即使预览吻合也不自动跳', () => {
+  const a = episode(1, 0, 2), b = episode(2, 0, 2);
+  for (const row of a.rows) row[1] = pattern(4000 + row[0]);
+  for (const row of b.rows) row[1] = pattern(10000 + row[0]);
+  const m = session(b, [a], { [key]: { op: { from: 0, to: 36 } } });
+  m.setPreview([[16, pattern(32)], [24, pattern(48)]]);
+  assert.equal(play(m, b), null);
+});
+
+test('轻微超限的噪声只佐证强对齐，不能独立学习或放行更大误差', () => {
+  const a = episode(1, 0, 2), b = episode(2, 0, 2);
+  const marks = { [key]: { op: { from: 0, to: 36 } } };
+  b.rows = b.rows.slice(0, 21);
+  for (const bits of [6, 7]) {
+    for (const row of b.rows) row[2] = (pattern(row[0]) ^ (row[0] % 3 === 1 ? (1 << bits) - 1 : 15)) >>> 0;
+    assert.equal(!!play(session(b, [a], marks), b)?.predicted, bits === 6);
+    assert.equal(play(session(b, [a]), b), null);
+  }
+});
+
+test('加载历史时拖动，之前的样本仍可保存，但不能拼接为连续命中', async (t) => {
+  const a = { ...episode(1, 0), group: 'custom:科普', learned: [{ type: 'op', from: 0, to: 20, peer: '3' }] };
+  const { learner, video, calls, updates } = harness(t, '科普', [a]);
+  for (let i = 0; i <= 18; i++) {
+    if (i === 10) learner.interrupt();
+    if (i >= 10 && i < 13) continue;
+    video.currentTime = 0.2 + i / 2;
+    learner.poll();
+  }
+  await settle();
+  assert.equal(calls.at(-1).rows.length, 16);
+  assert.deepEqual(updates, []);
+});
+
+test('只为可用的画面模板异步取预览，切走后不接收迟到的结果', async (t) => {
+  const a = { ...episode(1, 0, 2), group: 'custom:科普', learned: [{ type: 'op', from: 0, to: 20, peer: '3' }] };
+  for (const [history, options] of [[[a], {}], [[], { preview: true }], [[a], { preview: true, cautious: true }]]) {
+    const { calls } = harness(t, '科普', history, undefined, options);
+    await settle();
+    assert.ok(!calls.some(c => c.cmd === 'getPreview'));
+  }
+  let finish;
+  const response = new Promise(resolve => { finish = resolve; });
+  const { learner, calls, leave } = harness(t, '科普', [a], undefined, { preview: true, response });
+  await settle();
+  assert.deepEqual(calls.at(-1), { cmd: 'getPreview', media: { id: 'BVExample', cid: '51', duration: 120 } });
+  assert.ok(learner.matcher);
+  leave();
+  finish({ ok: true, frames: [[16, pattern(32)]] });
+  await settle();
+  assert.deepEqual(learner.matcher.preview, []);
+});
+
+test('换页造成的中途分岔先等共同片尾，未确认只在自然结束后学习', () => {
+  const a = credits(1), b = credits(2), c = credits(3);
+  const temporary = { seg: { type: 'ed', from: 550, to: 563, signal: 'visual', peer: '1' }, predicted: false, hits: 21 };
+  for (const end of ['match', 'interrupt', 'ended']) {
+    const m = session(c, [a, b]);
+    m.push(c.rows[0]);
+    assert.ok(m.ending.pairs.length);
+    assert.equal(m.choose([temporary]), null);
+    if (end === 'match') {
+      const result = play(m, c);
+      assert.equal(result.predicted, true);
+      assert.equal(result.to, duration);
+    } else if (end === 'interrupt') {
+      m.interrupt();
+      assert.equal(m.ended(), null);
+    } else {
+      assert.equal(m.ended().to, 563);
+      assert.equal(m.ended(), null);
+    }
+  }
+});
+
+test('演播室相同布景不能折抵动画开始后的确认时间，音轨匹配也受约束', () => {
+  const a = episode(1, 0, 2), b = episode(2, 0, 2);
+  const marks = { [key]: { op: { from: 0, to: 36 } } };
+  for (const clip of [a, b]) {
+    for (const row of clip.rows) {
+      const i = row[0];
+      row[1] = pattern(900 + i);
+      // 布景持续六秒，主持人略有移动，之后明显切镜。
+      if (i < 12) row[2] = (pattern(12) ^ 0xffffffff ^ (1 << i)) >>> 0;
+    }
+  }
+  const full = play(session(b, [a], marks), b);
+  assert.equal(full.to, 36);
+  assert.equal(full.observed, 14.5);
+  for (const row of b.rows.slice(28)) {
+    row[1] = pattern(3000 + row[0]);
+    row[2] = pattern(5000 + row[0]);
+  }
+  for (const cautious of [false, true]) {
+    assert.equal(play(new Matcher({ ...b, marks, history: [a], cautious }), b), null);
   }
 });

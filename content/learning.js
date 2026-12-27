@@ -4,11 +4,12 @@
   const { Matcher, side } = globalThis.BiliOpedFingerprint;
 
   class Learning {
-    constructor({ video, media, info, alias, marks, cautious, lookup, current, update }) {
+    constructor({ video, media, info, alias, marks, cautious, preview = false, lookup, current, update }) {
       this.video = video;
       this.duration = video.duration;
       this.src = video.currentSrc;
       this.cautious = cautious;
+      this.preview = preview;
       this.media = media;
       this.cid = String(info.cid);
       this.lookup = lookup;
@@ -17,6 +18,7 @@
       this.ranges = [];
       this.rows = [];
       this.learned = [];
+      this.replayStart = 0;
       this.last = -1;
       this.status = '正在确认所属合集';
       this.signal = '';
@@ -53,10 +55,16 @@
       if (!data?.ok) return this.fail();
       this.epoch = data.epoch;
       this.matcher = new Matcher({ ...data, cautious: this.cautious, group: this.group, cid: this.cid, duration: this.duration, marks });
+      if (this.preview && this.matcher.needsPreview() && side(Math.floor(this.video.currentTime * 2), this.duration) === 'op') {
+        // 不阻塞当前播放和实时判定，异步结果只供本次会话的片头交叉验证。
+        this.lookup({ cmd: 'getPreview', media: { id, cid: this.cid, duration: this.duration } }).then(data => {
+          if (!this.closed && this.current() && data?.ok) this.matcher.setPreview(data.frames);
+        }).catch(() => {});
+      }
       const label = alias || (this.group.startsWith('collection:') ? '同一合集' : '同一投稿');
       this.status = label + ' · ' + (data.history.length ? '已载入 ' + data.history.length + ' 集' : '正在学习第一集');
       // 元数据较慢时也保留这次播放已经观察到的开头。
-      for (const row of this.rows) this.accept(this.matcher.push(row));
+      for (const row of this.rows.slice(this.replayStart)) this.accept(this.matcher.push(row));
       this.flush();
     }
 
@@ -98,6 +106,8 @@
 
     interrupt() {
       this.cancelFrame();
+      // 历史还没载入时也要切断识别序列。已看过的格子仍可保存。
+      if (!this.matcher) this.replayStart = this.rows.length;
       this.matcher?.interrupt();
       this.flush();
       this.last = -1;

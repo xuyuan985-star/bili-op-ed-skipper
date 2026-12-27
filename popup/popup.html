@@ -75,6 +75,7 @@
           <option value="off">关闭</option><option value="suggest">学习并提示</option>
           <option value="auto">自动跳过 · 快速</option><option value="cautious">自动跳过 · 延长确认</option>
         </select></label>
+        <label id="preview-option" hidden title="仅在有可用片头模板时匿名读取当前分 P 的进度条缩略图">用进度条预览图核对片头<input type="checkbox" id="ugcPreview" role="switch"></label>
         <p id="fp-status" class="note" role="status"></p>
         <div id="fp-group" hidden>
           <div class="row">
@@ -86,8 +87,8 @@
         <div class="row">
           <details id="fp-help">
             <summary>跨集识别说明</summary>
-            <p class="note">仅分析正在播放的首尾，指纹留在本机。独立投稿可填同一系列名一起学习，清空后保存可恢复自动分组。看完两集重复段后，第三集可提前识别。</p>
-            <p class="note">快速模式在强匹配时约 4 秒可跳。如果只有开头几秒相同，建议选延长确认或仅提示。</p>
+            <p class="note">播放首尾时在本机提取指纹。独立投稿可填同一系列名一起学习，清空后保存可恢复自动分组。看完两集重复段后，第三集可提前识别。</p>
+            <p class="note">快速模式可匿名读取当前视频的进度条预览图，核对片头后半段，图片不落盘。核对通过时约 4 秒可跳，缺少证据时会多看几秒。</p>
           </details>
           <button id="fp-clear" class="text danger">关闭并清空指纹</button>
         </div>

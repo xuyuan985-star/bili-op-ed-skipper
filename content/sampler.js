@@ -55,10 +55,9 @@
     return fingerprint(features, 0.8, true);
   }
 
-  function frameFingerprint(video, ctx, features) {
-    const w = video.videoWidth, h = video.videoHeight;
+  function frameFingerprint(video, ctx, features, left = 0, top = 0, w = video.videoWidth, h = video.videoHeight) {
     // 避开边框、角标与常见字幕区。将灰度降采样为 8 × 4 格。
-    ctx.drawImage(video, w / 16, h / 8, w * 7 / 8, h * 3 / 4, 0, 0, 32, 16);
+    ctx.drawImage(video, left + w / 16, top + h / 8, w * 7 / 8, h * 3 / 4, 0, 0, 32, 16);
     const pixels = ctx.getImageData(0, 0, 32, 16).data;
     ctx.clearRect(0, 0, 32, 16);
     features.fill(0);
@@ -73,6 +72,10 @@
   }
 
   class BiliOpedSampler {
+    static previewHash(bitmap, ctx, left, top, width, height) {
+      return frameFingerprint(bitmap, ctx, new Float64Array(32), left, top, width, height);
+    }
+
     constructor(video) {
       this.video = video;
       this.src = video.currentSrc;

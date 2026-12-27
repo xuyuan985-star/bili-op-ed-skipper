@@ -120,7 +120,9 @@
       !previous && !mismatch && ['auto', 'cautious', 'suggest'].includes(settings.ugcFingerprint) &&
       video?.currentSrc && !video.srcObject && !video.mediaKeys && videoDuration(video) >= 60;
     const cautious = settings.ugcFingerprint === 'cautious';
-    if (learning && (!active || cautious !== learning.cautious || video !== learning.video || video.currentSrc !== learning.src ||
+    const preview = settings.ugcFingerprint === 'auto' && settings.ugcPreview && settings.autoSkip &&
+      settings.autoSkipOp && !marks[media?.key]?.op && !marks[seriesKey]?.op && !info.chapters?.length;
+    if (learning && (!active || cautious !== learning.cautious || preview !== learning.preview || video !== learning.video || video.currentSrc !== learning.src ||
         Math.abs(video.duration - learning.duration) > 0.5)) {
       stopLearning();
       refresh();
@@ -130,7 +132,7 @@
     const current = () => alive() && video === getVideo() && video.currentSrc === source &&
       settings.enabled && !disabled() && R.routeKey(parseMedia(location.href)) === key;
     learning = new globalThis.BiliOpedLearning({
-      video, media, info, marks, cautious, lookup, current, alias: fpAliases[media.id],
+      video, media, info, marks, cautious, preview, lookup, current, alias: fpAliases[media.id],
       update: (result) => {
         refresh();
         if (!result.predicted) notify('已学到跨集重复片段，后续集可提前识别');
