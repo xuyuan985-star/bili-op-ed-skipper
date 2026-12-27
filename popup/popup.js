@@ -16,6 +16,7 @@
   let wipeArmed = false;
   let armedTimer = 0;
   let injectTried = false;
+  let activeVideo = '';
 
   function getSettings() {
     return new Promise((resolve) => {
@@ -31,14 +32,19 @@
 
   function fillForm(settings) {
     for (const key of BOOL_KEYS) $(key).checked = !!settings[key];
+    $('enabled').checked = !!(settings.enabled && settings.autoSkip);
     for (const key of NUMBER_KEYS) $(key).value = String(Number(settings[key]) || 0);
     $('edAction').value = settings.edAction || 'jump';
+    $('ugcChapters').value = settings.ugcChapters || 'suggest';
+    $('ugcFingerprint').value = settings.ugcFingerprint || 'off';
   }
 
   function bindForm() {
     for (const key of BOOL_KEYS) {
       $(key).addEventListener('change', () => {
-        chrome.storage.sync.set({ [key]: $(key).checked });
+        // 兼容旧版单独保存的 autoSkip，把它和总开关合并到同一处操作。
+        const value = $(key).checked;
+        chrome.storage.sync.set(key === 'enabled' ? { enabled: value, autoSkip: value } : { [key]: value });
         if (key === 'enabled' && $(key).checked) refreshState();
       });
     }
@@ -49,9 +55,9 @@
         chrome.storage.sync.set({ [key]: value });
       });
     }
-    $('edAction').addEventListener('change', () => {
-      chrome.storage.sync.set({ edAction: $('edAction').value });
-    });
+    for (const key of ['edAction', 'ugcChapters', 'ugcFingerprint']) {
+      $(key).addEventListener('change', () => chrome.storage.sync.set({ [key]: $(key).value }));
+    }
   }
 
   /* ------------------------------ 状态 ------------------------------ */
@@ -65,7 +71,61 @@
     $('btn-rescan').disabled = false;
   }
 
+  function renderLearning(state) {
+    const id = state?.media?.kind === 'video' ? state.media.id : '';
+    if (id !== activeVideo) {
+      activeVideo = id;
+      $('fp-alias').value = state?.fpAlias || '';
+      $('fp-note').textContent = '';
+    }
+    $('fp-group').hidden = !id;
+    const enabled = $('ugcFingerprint').value !== 'off';
+    const waiting = !id ? '请在普通投稿页开启学习' : state.disabled || !$('enabled').checked ?
+      '已暂停学习' : state.duration && state.duration < 60 ? '不足 60 秒的投稿不参与学习' :
+        state.error || '等待播放和可用的音视频信号';
+    $('fp-status').textContent = enabled ? state?.fpStatus || waiting : '';
+  }
+
+  async function saveAlias() {
+    if (!activeVideo) return;
+    const name = $('fp-alias').value.trim();
+    if (name && !/^[\p{Script=Han}a-zA-Z0-9 _-]{1,32}$/u.test(name)) {
+      $('fp-note').textContent = '请使用中文、字母、数字、空格、短横线或下划线';
+      return;
+    }
+    const id = activeVideo;
+    const { fpAliases } = await chrome.storage.local.get({ fpAliases: {} });
+    if (name) fpAliases[id] = name;
+    else delete fpAliases[id];
+    await chrome.storage.local.set({ fpAliases });
+    $('fp-note').textContent = name ? '已保存，之后采集的指纹会进入此系列' : '已恢复自动分组';
+  }
+
+  async function clearLearning() {
+    const button = $('fp-clear');
+    if (!button.classList.contains('armed')) {
+      button.classList.add('armed');
+      button.textContent = '再点一次清空，保留手动标记';
+      setTimeout(() => {
+        button.classList.remove('armed');
+        button.textContent = '关闭并清空本地指纹';
+      }, 3500);
+      return;
+    }
+    button.classList.remove('armed');
+    button.textContent = '关闭并清空本地指纹';
+    try {
+      await chrome.storage.sync.set({ ugcFingerprint: 'off' });
+      $('ugcFingerprint').value = 'off';
+      const result = await chrome.runtime.sendMessage({ cmd: 'fp', action: 'clear' });
+      $('fp-note').textContent = result?.ok ? '指纹已清空，手动标记和系列名已保留' : '未能清空指纹，请重试';
+    } catch {
+      $('fp-note').textContent = '未能清空指纹，请重试';
+    }
+  }
+
   function renderEmpty(message) {
+    renderLearning(null);
     $('state-media').textContent = message;
     $('state-segments').textContent = '—';
     $('state-time').textContent = '—';
@@ -79,6 +139,7 @@
       renderEmpty('未识别页面');
       return;
     }
+    renderLearning(state);
     $('state-media').textContent = state.media.label || '—';
 
     $('btn-toggle').textContent = state.disabled ? '启用本视频' : '禁用本视频';
@@ -103,7 +164,10 @@
     note.textContent = message;
     note.classList.toggle('warn', !!state.error);
 
-    setButtons(true);
+    setButtons(!!state.media.key);
+    for (const type of ['op', 'ed']) {
+      $('btn-skip-' + type).disabled = !state.segments?.some((seg) => seg.type === type);
+    }
   }
 
   function askContentScript() {
@@ -232,6 +296,10 @@
     });
     $('btn-export').addEventListener('click', exportMarks);
     $('btn-wipe').addEventListener('click', armWipe);
+    $('fp-clear').addEventListener('click', clearLearning);
+    $('fp-save').addEventListener('click', () => saveAlias().catch(() => {
+      $('fp-note').textContent = '保存失败，请重试';
+    }));
 
     refreshState();
     timer = setInterval(refreshState, 1000);

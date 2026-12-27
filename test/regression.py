@@ -1,0 +1,528 @@
+"""离线播放回归测试。需要 Python 3 和安装了 Chromium 或 Edge 的 Playwright。
+
+    python -m pip install "playwright>=1.49"
+    python -m playwright install chromium
+    python -B test/regression.py -v
+    python -B test/regression.py --edge -v
+
+所有网页、接口响应和播放时间都是合成的。网络已禁用，不读取真实音视频。
+使用同一页面模拟两个执行环境和 chrome 消息，覆盖清单内的脚本及识别模块。
+"""
+import json
+from pathlib import Path
+import sys
+import unittest
+
+from playwright.sync_api import sync_playwright
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ORIGIN = 'https://www.bilibili.com'
+VIDEO = '/video/BV1Qx411V7qS'
+MODULES = {f'{ORIGIN}/lib/{file.name}': file for file in (ROOT / 'lib').glob('*.js')}
+HTML = '<!doctype html><body><div class="bpx-player-video-wrap"><video></video></div></body>'
+ED = {'clipType': 'CLIP_TYPE_ED', 'start': 1340, 'end': 1429}
+
+BOOTSTRAP = r"""async opts => {
+  // 没有媒体源。用可写的播放器状态精确控制定时器、拖动和换播放器。
+  function video(node) {
+    return Object.defineProperties(node, {
+      currentTime: {value: 0, writable: true},
+      duration: {value: 1500, writable: true},
+      paused: {value: false, writable: true},
+      seeking: {value: false, writable: true},
+      ended: {value: false, writable: true},
+      readyState: {value: 4}
+    });
+  }
+  const saved = {marks: opts.marks || {}, disabled: {}};
+  function respond(cb, result) {
+    return cb ? cb(result) : Promise.resolve(result);
+  }
+  const listeners = [];
+  const f = window.fixture = {
+    v: video(document.querySelector('video')),
+    saved, seeks: [], requests: [], lookups: [], toasts: [], offline: opts.offline,
+    replaceVideo() {
+      const next = video(document.createElement('video'));
+      this.v.replaceWith(next);
+      this.v = next;
+    },
+    msg(cmd, extra = {}) {
+      let result;
+      for (const fn of listeners) fn({cmd, ...extra}, {}, response => {result = response});
+      return result;
+    },
+    panel(id) {
+      return document.querySelector('#bili-oped-host').shadowRoot.getElementById(id);
+    },
+    drag(time) {
+      this.v.seeking = true;
+      this.v.currentTime = time;
+      this.v.dispatchEvent(new Event('seeking'));
+      this.v.dispatchEvent(new Event('timeupdate'));
+      this.v.seeking = false;
+      this.v.dispatchEvent(new Event('seeked'));
+    },
+    opPoint(edge) {
+      this.panel('card').querySelector('[data-mark=op-' + edge + ']').click();
+    },
+    markOp() {
+      this.v.currentTime = 11;
+      this.opPoint('from');
+      this.v.currentTime = 35;
+      this.opPoint('to');
+    }
+  };
+  window.player = {
+    seek(t) {
+      f.seeks.push(t);
+      if (!opts.swallowFirst || f.seeks.length > 1) f.v.currentTime = t;
+    },
+    pause() {f.v.paused = true}
+  };
+  Object.assign(window.chrome ||= {}, {
+    runtime: {
+      id: 'offline-test',
+      onMessage: {addListener(fn) {listeners.push(fn)}},
+      sendMessage(m, cb) {
+        if (m.cmd !== 'getSkip') throw Error(m.cmd);
+        f.lookups.push(m);
+        const reply = async () => cb(await window.lookup(m.media, {force: m.force, chapters: m.chapters}));
+        if (opts.hold && f.lookups.length === 1) f.resume = reply;
+        else reply();
+      }
+    },
+    storage: {
+      local: {
+        get(d, cb) {return respond(cb, structuredClone(saved))},
+        set(d, cb) {Object.assign(saved, structuredClone(d)); return respond(cb)}
+      },
+      sync: {get(d, cb) {return respond(cb, {...d, ...opts.settings})}},
+      onChanged: {addListener() {}}
+    }
+  });
+  window.fetch = async input => {
+    const url = new URL(input);
+    f.requests.push(url.pathname);
+    let payload;
+    if (url.pathname.endsWith('/season')) {
+      const first = {id: 101, cid: 11, duration: 1500000,
+        skip: opts.empty ? {} : {op: {start: 132, end: 231}, ed: {start: 1340, end: 1429}}};
+      if (opts.onlyOp) delete first.skip.ed;
+      const second = {id: 102, cid: 12, duration: 1500000, skip: {}};
+      payload = {code: 0, result: {season_id: 7, episodes: [first, second]}};
+    } else if (url.pathname.endsWith('/playurl')) {
+      if (f.offline) throw Error('synthetic network outage');
+      payload = {code: 0, result: {clip_info_list: opts.clips || []}};
+    } else if (url.pathname === '/x/player/pagelist') {
+      payload = {code: 0, data: [{cid: 99, page: 1, duration: 1500, part: '示例'}]};
+    } else if (url.pathname === '/x/player/v2') {
+      payload = {code: 0, data: {cid: 99, bvid: 'BV1Qx411V7qS', aid: 10, view_points: [
+        {content: '片头', from: 10, to: 50}, {content: '正文', from: 50, to: 1430},
+        {content: '片尾', from: 1430, to: 1500}
+      ]}};
+    } else {
+      throw Error('Unexpected API path ' + url.pathname);
+    }
+    return {ok: true, text: async () => JSON.stringify(payload), json: async () => payload};
+  };
+  window.lookup = (await import('/lib/bili-api.js')).fetchSkip;
+}"""
+
+
+def local_only(route):
+    request = route.request
+    if request.resource_type == 'document' and request.url.startswith(ORIGIN + '/'):
+        route.fulfill(content_type='text/html; charset=utf-8', body=HTML)
+    elif request.resource_type == 'script' and request.url in MODULES:
+        route.fulfill(content_type='text/javascript; charset=utf-8', path=MODULES[request.url])
+    else:
+        route.abort()
+
+
+class Playback(unittest.TestCase):
+    channel = 'chromium'
+
+    @classmethod
+    def setUpClass(cls):
+        pw = sync_playwright().start()
+        cls.addClassCleanup(pw.stop)
+        browser = pw.chromium.launch(
+            channel=cls.channel, headless=True,
+            args=['--disable-background-networking', '--disable-sync',
+                  '--disable-gpu', '--host-resolver-rules=MAP * ~NOTFOUND'])
+        cls.addClassCleanup(browser.close)
+        cls.ctx = browser.new_context(offline=True, service_workers='block')
+        cls.ctx.route('**/*', local_only)
+        manifest = json.loads((ROOT / 'manifest.json').read_text('utf-8'))
+        cls.scripts = [ROOT / name for group in manifest['content_scripts'] for name in group['js']]
+
+    def open(self, path='ep101', **options):
+        page = self.ctx.new_page()
+        self.addCleanup(page.close)
+        errors = []
+        page.on('pageerror', lambda error: errors.append(str(error)))
+        self.addCleanup(self.assertEqual, errors, [])
+        self.js = page.evaluate
+        self.advance = page.clock.run_for
+        page.goto(ORIGIN + (path if path.startswith('/') else '/bangumi/play/' + path))
+        page.clock.install(time='2026-01-01T12:00:00Z')
+        page.clock.pause_at('2026-01-01T12:00:03Z')
+        self.js(BOOTSTRAP, options)
+        for script in self.scripts:
+            page.add_script_tag(path=script)
+        self.assertEqual(errors, [])
+        self.js("""() => {
+          const toast = fixture.panel('toast');
+          new MutationObserver(() => fixture.toasts.push(toast.textContent))
+            .observe(toast, {subtree: true, childList: true, characterData: true});
+        }""")
+
+    def state(self):
+        return self.js("fixture.msg('getState').state")
+
+    def toasts(self):
+        return self.js("fixture.toasts.join(' ')")
+
+    def ranges(self):
+        return [(s['type'], s['from'], s['to']) for s in self.state()['segments']]
+
+    def at(self, seconds, wait=500):
+        self.js('t => {fixture.v.currentTime = t}', seconds)
+        self.advance(wait)
+
+    def assert_playback(self, current, seeks):
+        self.assertEqual(self.js('[fixture.v.currentTime, fixture.seeks]'), [current, seeks])
+
+    def test_default_chapters_suggest_only(self):
+        self.open(VIDEO)
+        self.at(12)
+        self.assertCountEqual(self.ranges(), [('op', 10, 50), ('ed', 1430, 1500)])
+        self.assert_playback(12, [])
+        self.js("fixture.msg('skip', {type: 'op'})")
+        self.advance(1000)
+        self.assert_playback(50, [50])
+
+    def test_chapters_disabled(self):
+        self.open(VIDEO, settings={'ugcChapters': 'off'})
+        self.at(12)
+        self.assertNotIn('/x/player/v2', self.js('fixture.requests'))
+        self.assertEqual(self.ranges(), [])
+        self.assert_playback(12, [])
+
+    def test_chapters_auto(self):
+        self.open(VIDEO, settings={'ugcChapters': 'auto'})
+        self.at(12)
+        self.assert_playback(50, [50])
+
+    def test_undo_auto_seek_returns_once(self):
+        self.open()
+        self.at(136.25)
+        self.assertTrue(self.js("fixture.panel('undo').getBoundingClientRect().width > 0"))
+        self.advance(6800)
+        self.js("fixture.panel('undo').click()")
+        self.advance(500)
+        self.assertTrue(self.js("fixture.panel('undo').hidden"))
+        self.assert_playback(136.25, [231, 136.25])
+        self.js("fixture.panel('skip-op').click()")
+        self.assert_playback(231, [231, 136.25, 231])
+        self.assertTrue(self.js("fixture.panel('undo').hidden"))
+
+    def test_undo_expires_and_drag_cancels(self):
+        self.open()
+        self.at(133)
+        self.advance(8100)
+        self.assertTrue(self.js("fixture.panel('undo').hidden"))
+        self.at(1341)
+        self.assertFalse(self.js("fixture.panel('undo').hidden"))
+        self.js("fixture.drag(1444)")
+        self.assertTrue(self.js("fixture.panel('undo').hidden"))
+        self.js("fixture.panel('undo').click()")
+        self.assert_playback(1444, [231, 1429])
+
+    def test_undo_honors_disabled_toasts(self):
+        self.open(settings={'showToast': False})
+        self.at(133)
+        self.assertTrue(self.js("fixture.panel('undo').hidden"))
+        self.assert_playback(231, [231])
+
+    def test_normal_op_and_ed(self):
+        self.open()
+        self.at(133)
+        self.assert_playback(231, [231])
+        self.at(1341, 2200)
+        self.assert_playback(1429, [231, 1429])
+
+    def test_pause_ed(self):
+        self.open(settings={'edAction': 'pause'})
+        self.at(1341, 1200)
+        self.assertTrue(self.js('fixture.v.paused'))
+        self.assert_playback(1341, [])
+
+    def test_player_missing_uses_native_seek(self):
+        self.open()
+        self.js('delete window.player')
+        self.at(133, 1200)
+        self.assert_playback(231, [])
+
+    def test_disabled(self):
+        self.open(settings={'enabled': False})
+        self.at(133, 2000)
+        self.assert_playback(133, [])
+
+    def test_manual_skip_with_auto_off(self):
+        self.open(settings={'autoSkip': False})
+        self.at(133)
+        self.assert_playback(133, [])
+        self.js("fixture.msg('skip', {type: 'op'})")
+        self.advance(1000)
+        self.assert_playback(231, [231])
+
+    def test_late_response_does_not_replace_new_episode(self):
+        self.open(hold=True)
+        self.js("history.pushState({}, '', '/bangumi/play/ep102')")
+        self.advance(1250)
+        self.assertEqual(self.state()['media']['key'], 'ep:102')
+        self.assertFalse(self.state()['loading'])
+        self.js('fixture.resume()')
+        self.at(133)
+        self.assertEqual(self.ranges(), [])
+        self.assert_playback(133, [])
+
+    def test_new_url_must_not_skip_the_old_video(self):
+        self.open('ep102')
+        self.at(1341)
+        self.js("history.pushState({}, '', '/bangumi/play/ep101')")
+        self.advance(1200)
+        self.assertIn(('ed', 1340, 1429), self.ranges())
+        self.assert_playback(1341, [])
+        self.at(133)
+        self.assert_playback(231, [231])
+
+    def test_resume_event_can_be_first_signal_of_navigation(self):
+        self.open('ep102')
+        self.at(1400)
+        # 复用一个 video，加载新一集并恢复进度时，地址轮询尚未执行。
+        self.js("""history.pushState({}, '', '/bangumi/play/ep101');
+                   fixture.v.currentTime = 133;
+                   fixture.v.dispatchEvent(new Event('loadedmetadata'))""")
+        self.advance(1500)
+        self.assertEqual(self.state()['media']['key'], 'ep:101')
+        self.assert_playback(231, [231])
+
+    def test_no_retry_into_next_episode(self):
+        self.open()
+        self.at(1341, 750)
+        self.assert_playback(1429, [1429])
+        self.js("history.pushState({}, '', '/bangumi/play/ep102'); fixture.v.currentTime = 0")
+        self.advance(2200)
+        self.assertEqual(self.state()['media']['key'], 'ep:102')
+        self.assert_playback(0, [1429])
+
+    def test_no_retry_on_replaced_video(self):
+        self.open(swallowFirst=True)
+        self.at(1341, 300)
+        self.js('fixture.replaceVideo()')
+        self.advance(2200)
+        self.assert_playback(0, [1429])
+
+    def test_disable_cancels_retry(self):
+        self.open(swallowFirst=True)
+        self.at(1341, 300)
+        self.js("fixture.msg('toggleDisabled'); fixture.v.currentTime = 0")
+        self.advance(2200)
+        self.assertTrue(self.state()['disabled'])
+        self.assert_playback(0, [1429])
+
+    def test_swallowed_seek_recovers(self):
+        self.open(swallowFirst=True)
+        self.at(1341, 2500)
+        self.assert_playback(1429, [1429])  # 原生兜底无需重复调用播放器
+
+    def test_manual_drag_cancels_retry(self):
+        self.open(swallowFirst=True)
+        self.at(1341, 300)
+        # 仍在 ED 内，且变化量和正常播放相符，只有 seeking 能区分这次手动拖动。
+        self.js('fixture.drag(1341.5)')
+        self.advance(2200)
+        self.assert_playback(1341.5, [1429])
+
+    def test_drag_back_to_handled_op_does_not_skip_again(self):
+        self.open()
+        self.at(133)
+        self.assert_playback(231, [231])
+        self.js('fixture.drag(151)')
+        self.advance(1500)
+        self.assert_playback(151, [231])
+
+    def test_paused_drag_into_op_waits_for_playback(self):
+        self.open()
+        self.js('fixture.v.paused = true; fixture.drag(147)')
+        self.advance(1500)
+        self.assert_playback(147, [])
+        self.js("fixture.v.paused = false; fixture.v.dispatchEvent(new Event('playing'))")
+        self.advance(500)
+        self.assert_playback(231, [231])
+
+    def test_marking_protects_drag_into_op(self):
+        self.open()
+        self.js("fixture.v.currentTime = 125; fixture.opPoint('from'); fixture.drag(148)")
+        self.advance(1500)
+        self.assert_playback(148, [])
+        self.js("fixture.opPoint('to')")
+        self.advance(500)
+        self.assertIn(('op', 125, 148), self.ranges())
+        self.assert_playback(148, [])
+
+    def test_fixed_op_waits_for_recognition(self):
+        self.open(hold=True, settings={'fixedOpSec': 90})
+        self.advance(750)
+        self.assertTrue(self.state()['loading'])
+        self.assert_playback(0, [])
+        self.js('fixture.resume()')
+        self.assertFalse(self.state()['loading'])
+        self.at(133)
+        self.assert_playback(231, [231])
+
+    def test_official_preference_prevents_early_manual_skip(self):
+        self.open(hold=True, settings={'preferManual': False},
+                  marks={'ep:101': {'op': {'from': 0, 'to': 90}}})
+        self.advance(800)
+        self.assert_playback(0, [])
+        self.js('fixture.resume()')
+        self.at(133)
+        self.assert_playback(231, [231])
+
+    def test_fixed_op_waits_for_video_metadata(self):
+        self.open(VIDEO, hold=True, settings={'ugcChapters': 'off', 'fixedOpSec': 90})
+        self.advance(750)
+        self.assertTrue(self.state()['loading'])
+        self.assert_playback(0, [])
+        self.js('fixture.resume()')
+        self.advance(1000)
+        self.assert_playback(90, [90])
+
+    def test_missing_episode_does_not_use_first(self):
+        self.open('ep999')
+        self.at(133, 1200)
+        self.assertFalse(self.state()['loading'])
+        self.assertEqual(self.ranges(), [])
+        self.assert_playback(133, [])
+
+    def test_season_page_marks_only_resolved_episode(self):
+        self.open('ss7?p=1')
+        self.js('fixture.markOp()')
+        self.assertEqual(self.js('Object.keys(fixture.saved.marks)'), ['ep:101'])
+        self.assertIn(('op', 11, 35), self.ranges())
+        self.js("history.pushState({}, '', '?p=2')")
+        self.advance(1200)
+        state = self.state()
+        self.assertEqual(state['media']['page'], 2)
+        self.assertEqual(state['media']['key'], 'ep:102')
+        self.assertFalse(state['hasMark'])
+        self.assertEqual(self.ranges(), [])
+
+    def test_season_rule_requires_explicit_action(self):
+        self.open('ss7?p=1')
+        self.js("fixture.markOp(); fixture.panel('series').click()")
+        self.assertCountEqual(self.js('Object.keys(fixture.saved.marks)'), ['ep:101', 'series:7'])
+        self.js("history.pushState({}, '', '?p=2')")
+        self.advance(1200)
+        self.assertEqual(self.state()['media']['key'], 'ep:102')
+        self.assertEqual(self.ranges(), [('op', 11, 35)])
+        self.assertEqual(self.state()['segments'][0]['src'], 'series')
+
+    def test_legacy_ambiguous_mark_does_not_apply_to_all(self):
+        original = {'ss:7': {'op': {'from': 11, 'to': 35}}}
+        self.open('ss7?p=2', marks=original)
+        self.at(12)
+        self.assertEqual(self.state()['media']['key'], 'ep:102')
+        self.assertEqual(self.js('fixture.saved.marks'), original)
+        self.assert_playback(12, [])
+
+    def test_unresolved_season_cannot_save_marks(self):
+        self.open('ss7?p=1', hold=True)
+        self.assertTrue(self.state()['loading'])
+        self.js('fixture.markOp()')
+        self.assertEqual(self.js('fixture.saved.marks'), {})
+
+    def test_rescan_bypasses_failed_fallback_cache(self):
+        self.open(empty=True, offline=True, clips=[ED])
+        requests = self.js('fixture.requests')
+        self.assertTrue(any(s.endswith('/playurl') for s in requests))
+        self.assertEqual(self.ranges(), [])
+        self.js("fixture.offline = false; fixture.msg('rescan')")
+        self.advance(250)
+        self.assertGreater(self.js('fixture.requests.length'), len(requests))
+        self.assertTrue(self.js('fixture.lookups.at(-1).force'))
+        self.assertEqual(self.ranges(), [('ed', 1340, 1429)])
+
+    def test_rescan_refetches_successfully_cached_data(self):
+        self.open()
+        initial = self.js('fixture.requests.length')
+        self.assertIn(('op', 132, 231), self.ranges())
+        self.js("fixture.msg('rescan')")
+        self.advance(250)
+        self.assertGreater(self.js('fixture.requests.length'), initial)
+        self.assertIn(('op', 132, 231), self.ranges())
+
+    def test_fallback_fills_only_missing_ed(self):
+        self.open(onlyOp=True, clips=[ED, {'clipType': 'CLIP_TYPE_OP', 'start': 0, 'end': 88}])
+        self.assertCountEqual(self.ranges(), [('op', 132, 231), ('ed', 1340, 1429)])
+
+    def test_no_next_control_never_reports_success(self):
+        self.open(settings={'edAction': 'next'})
+        self.at(1341, 4200)
+        self.assertEqual(self.state()['media']['key'], 'ep:101')
+        self.assertNotIn('已切到下一集', self.toasts())
+        self.assertIn('无法切换下一集', self.toasts())
+
+    def next_accepted(self):
+        self.open(settings={'edAction': 'next'})
+        self.js('() => {fixture.attempts = 0; player.next = () => ++fixture.attempts}')
+
+    def test_next_times_out_without_navigation(self):
+        self.next_accepted()
+        self.at(1341, 5500)
+        self.assertEqual(self.js('fixture.attempts'), 1)
+        self.assertNotIn('已切到下一集', self.toasts())
+        self.assertIn('未确认切集', self.toasts())
+
+    def test_url_change_alone_does_not_confirm_next(self):
+        self.next_accepted()
+        self.at(1341, 600)
+        self.js("history.pushState({}, '', '/bangumi/play/ep102')")
+        self.advance(4500)
+        self.assertEqual(self.state()['media']['key'], 'ep:102')
+        self.assertNotIn('已切到下一集', self.toasts())
+        self.assertIn('未确认切集', self.toasts())
+        self.assert_playback(1341, [])
+
+    def test_next_delayed_progress_reset_confirms_once(self):
+        self.next_accepted()
+        self.at(1341, 600)
+        self.js("history.pushState({}, '', '/bangumi/play/ep102')")
+        self.advance(650)
+        self.assertNotIn('已切到下一集', self.toasts())
+        self.at(0, 1200)
+        self.assertEqual(self.toasts().count('已切到下一集'), 1)
+        self.assertEqual(self.js('fixture.attempts'), 1)
+
+    def test_next_waits_for_navigation(self):
+        self.next_accepted()
+        self.at(1341, 600)
+        self.assertEqual(self.js('fixture.attempts'), 1)
+        self.assertNotIn('已切到下一集', self.toasts())
+        self.js("history.pushState({}, '', '/bangumi/play/ep102'); fixture.v.currentTime = 0")
+        self.advance(1500)
+        self.assertEqual(self.state()['media']['key'], 'ep:102')
+        self.assertIn('已切到下一集', self.toasts())
+        self.assertEqual(self.js('fixture.attempts'), 1)
+
+
+if __name__ == '__main__':
+    if '--edge' in sys.argv:
+        Playback.channel = 'msedge'
+        sys.argv.remove('--edge')
+    unittest.main()

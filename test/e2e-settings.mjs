@@ -209,7 +209,9 @@ try {
     client,
     `(() => {
       const v = document.querySelector('.bpx-player-video-wrap video') || document.querySelector('video');
-      try { v.pause(); } catch (e) {}
+      // 暂停时不再触发自动动作，须在播放状态下验证开关。
+      v.muted = true;
+      v.play().catch(() => {});
       v.currentTime = 140;
     })()`,
   );
@@ -241,7 +243,9 @@ try {
     client,
     `(() => {
       const v = document.querySelector('.bpx-player-video-wrap video') || document.querySelector('video');
-      try { v.pause(); } catch (e) {}
+      // 暂停时不再触发自动动作，须在播放状态下验证开关。
+      v.muted = true;
+      v.play().catch(() => {});
       v.currentTime = 1341; // ED 从 1340 开始，延迟 5 秒 → 1345 之前不该跳
     })()`,
   );
@@ -333,7 +337,9 @@ try {
     client,
     `(() => {
       const v = document.querySelector('.bpx-player-video-wrap video') || document.querySelector('video');
-      try { v.pause(); } catch (e) {}
+      // 暂停时不再触发自动动作，须在播放状态下验证开关。
+      v.muted = true;
+      v.play().catch(() => {});
       v.currentTime = 140;
     })()`,
   );

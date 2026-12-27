@@ -1,0 +1,335 @@
+// 离线回归：所有接口均使用本地合成数据，额外网络请求会使测试失败。
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { clearSkipCache, fetchSkip, fetchVideoGroup, findClipList, segmentsFromClipList, segmentsFromSkip } from '../lib/bili-api.js';
+
+const ep = { kind: 'bangumi', type: 'ep', id: '12' };
+const ss = { kind: 'bangumi', type: 'ss', id: '7', page: 2 };
+const video = { kind: 'video', id: 'BVabcd' };
+const op = { start: 0, end: 45 };
+const ed = { start: 860, end: 900 };
+const episode = (id, skip = { op, ed }) => ({ id, cid: 100 + id, duration: 900000, skip });
+const season = (...episodes) => ({ code: 0, result: { season_id: 7, episodes } });
+const clip = (type, start, end) => ({ clipType: 'CLIP_TYPE_' + type, start, end });
+const clips = (...list) => ({ code: 0, result: { video_info: { clip_info_list: list } } });
+const pages = { code: 0, data: [{ cid: 20, page: 1, duration: 15500 }, { cid: 22, page: 2, duration: 601 }] };
+const chapter = { content: '片头', from: 0, to: 50 };
+const points = (extra = {}) => ({ code: 0, data: { cid: 20, bvid: video.id, view_points: [chapter], ...extra } });
+const view = (extra = {}) => ({
+  code: 0, data: { aid: 18, bvid: video.id, cid: 20, pages: pages.data, owner: { mid: 99 }, ...extra },
+});
+
+function mockFetch(t, ...responses) {
+  clearSkipCache();
+  const calls = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const { pathname, searchParams } = new URL(url);
+    const response = responses[calls.length];
+    calls.push({ pathname, params: Object.fromEntries(searchParams), ...options });
+    if (response === undefined) throw new Error('未预期的请求 ' + url);
+    if (response instanceof Error) throw response;
+    if (typeof response === 'function') return response(options);
+    return { ok: true, text: async () => JSON.stringify(await response) };
+  });
+  t.after(() => {
+    clearSkipCache();
+    assert.equal(calls.length, responses.length, '接口调用次数');
+  });
+  return calls;
+}
+
+test('拒绝空值、负数、过短区间和相似标签，保留 0 秒起点', () => {
+  for (const value of [null, false, [], ' ', -1, Infinity, NaN]) {
+    assert.deepEqual(segmentsFromSkip({ op: { start: value, end: 99 } }), []);
+  }
+  assert.deepEqual(segmentsFromSkip({ op: { start: '0', end: '45' }, ed: { start: 20, end: 21 } }),
+    [{ type: 'op', from: 0, to: 45 }]);
+  const nested = { clip_info_list: [], data: { clip_info_list: [
+    clip('OP_EXTRA', 0, 10), clip('EDIT', 5, 9), clip('OP', -2, 20), clip('ED', '850', 880),
+  ] } };
+  nested.cycle = nested;
+  assert.deepEqual(segmentsFromClipList(findClipList(nested)), [{ type: 'ed', from: 850, to: 880, toast: '' }]);
+});
+
+test('ep 缺失不使用首集，ss 越界不跳花絮，返回其他季时拒绝匹配', async (t) => {
+  const one = season(episode(11));
+  one.result.sections = [{ episodes: [episode(13)] }];
+  mockFetch(t, one, one, season(episode(11), episode(12)));
+  assert.match((await fetchSkip(ep)).error, /ep12/);
+  assert.match((await fetchSkip(ss)).error, /第 2 集/);
+  assert.match((await fetchSkip({ ...ss, id: '9' })).error, /季编号/);
+  assert.equal((await fetchSkip({ ...ss, page: 0 })).ok, false);
+});
+
+test('ep 可精确命中特别篇，ss 按正片索引分开缓存，有双段时不请求备用接口', async (t) => {
+  const list = season(episode(11), episode(13));
+  list.result.sections = [{ episodes: [episode(12)] }];
+  const calls = mockFetch(t, list, list, list);
+  const result = await fetchSkip(ep, { chapters: true });
+  assert.equal(result.epId, 12);
+  assert.equal(result.cid, 112);
+  assert.equal(result.seriesKey, 'ss:7');
+  assert.equal(result.duration, 900);
+  assert.equal(result.source, 'official');
+  assert.equal(result.segments.length, 2);
+  assert.equal((await fetchSkip({ ...ep, page: 2 })).cached, true);
+  assert.equal((await fetchSkip(ss)).epId, 13);
+  assert.equal((await fetchSkip({ ...ss, page: 1 })).epId, 11);
+  assert.deepEqual(calls.map((c) => c.params), [{ ep_id: '12' }, { season_id: '7' }, { season_id: '7' }]);
+});
+
+test('主接口已有片头，第一备用接口重复片头，第二备用接口补片尾', async (t) => {
+  const calls = mockFetch(t, season(episode(12, { op })), clips(clip('OP', 1, 90)), clips(clip('ED', 860, 900)));
+  const data = await fetchSkip(ep);
+  assert.deepEqual(data.segments, [
+    { type: 'op', from: 0, to: 45 }, { type: 'ed', from: 860, to: 900, toast: '' },
+  ]);
+  assert.deepEqual(calls.slice(1).map((c) => c.pathname), ['/pgc/player/web/playurl', '/pgc/player/web/v2/playurl']);
+  assert.equal(calls[2].params.ep_id, '12');
+  assert.equal(calls[2].params.cid, '112');
+});
+
+test('只缺片头时补足即停，第一备用接口也能和第二备用接口互补', async (t) => {
+  mockFetch(t, season(episode(12, { ed })), clips(clip('OP', 5, 45), clip('ED', 750, 810)),
+    season(episode(12, {})), clips(clip('ED', 860, 900)), clips(clip('OP', 5, 45)));
+  const first = await fetchSkip(ep);
+  assert.deepEqual(first.segments.map((s) => s.from), [5, 860]);
+  const second = await fetchSkip(ep, { force: true });
+  assert.equal(second.source, 'official-clip');
+  assert.deepEqual(second.segments.map((s) => s.from), [5, 860]);
+});
+
+test('冲突的备用片尾不能挤掉主片头，同源冲突则用下一接口重新判断', async (t) => {
+  mockFetch(t, season(episode(12, { op })), clips(clip('ED', 44, 90)), clips(clip('ED', 860, 9999)),
+    season(episode(12, { op, ed: { start: 10, end: 80 } })), clips(clip('OP', 5, 60), clip('ED', 860, 900)));
+  const primary = await fetchSkip(ep);
+  assert.deepEqual(primary.segments, [{ type: 'op', from: 0, to: 45 }]);
+  const fallback = await fetchSkip(ep, { force: true });
+  assert.deepEqual(fallback.segments.map((s) => s.from), [5, 860]);
+});
+
+test('备用接口报错或剧集不匹配，保留主数据并允许重试', async (t) => {
+  const mismatch = clips(clip('ED', 850, 900));
+  mismatch.result.cid = 113;
+  mockFetch(t, season(episode(12, { op })), mismatch, { code: -1, message: '失败' },
+    season(episode(12, {})), new Error('离线'), clips(clip('ED', 860, 900), clip('OP', 40, 70)));
+  const partial = await fetchSkip(ep);
+  assert.equal(partial.ok, true);
+  assert.equal(partial.partial, true);
+  assert.match(partial.error, /备用/);
+  assert.deepEqual(partial.segments, [{ type: 'op', from: 0, to: 45 }]);
+  const retry = await fetchSkip(ep);
+  assert.equal(retry.segments.length, 2);
+  assert.equal(retry.error, undefined);
+  assert.equal((await fetchSkip(ep)).cached, true);
+});
+
+test('失败不等于无数据，只有正常无分段才缓存，强制刷新绕过已缓存结果', async (t) => {
+  const empty = season(episode(12, {}));
+  mockFetch(t, () => ({ ok: false, status: 503 }), () => ({ ok: true, text: async () => '<html>' }),
+    empty, new Error('离线'), clips(), empty, clips(), clips(), season(episode(12)));
+  assert.match((await fetchSkip(ep)).error, /503/);
+  assert.match((await fetchSkip(ep)).error, /JSON/);
+  assert.equal((await fetchSkip(ep)).partial, true);
+  const valid = await fetchSkip(ep);
+  assert.deepEqual(valid.segments, []);
+  assert.equal(valid.error, undefined);
+  assert.match(valid.hint, /没有/);
+  assert.equal((await fetchSkip(ep)).cached, true);
+  assert.equal((await fetchSkip(ep, { force: true })).segments.length, 2);
+});
+
+test('合并并发查询，慢请求不能写回刷新后的缓存', async (t) => {
+  let finish;
+  const old = new Promise((resolve) => { finish = resolve; });
+  mockFetch(t, old, season(episode(12)));
+  const first = fetchSkip(ep);
+  const same = fetchSkip(ep);
+  assert.equal((await fetchSkip(ep, { force: true })).segments[0].from, 0);
+  finish(season(episode(12, { op: { start: 10, end: 40 }, ed })));
+  assert.equal((await first).segments[0].from, 10);
+  assert.deepEqual(await same, await first);
+  const latest = await fetchSkip(ep);
+  assert.equal(latest.cached, true);
+  assert.equal(latest.segments[0].from, 0);
+});
+
+test('清缓存时使尚未返回的请求失去写入资格', async (t) => {
+  mockFetch(t, pages, pages);
+  const old = fetchSkip(video);
+  clearSkipCache();
+  await old;
+  assert.equal((await fetchSkip(video)).cached, undefined);
+});
+
+test('普通投稿按 P 编号定位，越界不回落，三小时以上仍按秒计', async (t) => {
+  const calls = mockFetch(t, { ...pages, data: [...pages.data].reverse() }, pages, pages, { code: 0, data: [{ cid: 0 }] });
+  assert.equal((await fetchSkip(video)).duration, 15500);
+  assert.equal((await fetchSkip({ ...video, page: 2 }, { chapters: 'true' })).cid, 22);
+  assert.match((await fetchSkip({ ...video, page: 3 })).error, /第 3 P/);
+  assert.equal((await fetchSkip({ ...video, page: 0 })).ok, false);
+  assert.match((await fetchSkip(video, { force: true, chapters: true })).error, /cid/);
+  assert.ok(calls.every((c) => c.pathname === '/x/player/pagelist'));
+});
+
+test('仅启用章节模式才匿名请求，限制返回字段，长标题保留范围防止漏判重叠', async (t) => {
+  const opts = { chapters: true };
+  const response = points({ user: 'irrelevant', view_points: [
+    { ...chapter, from: '0', to: '50', extra: 'irrelevant' },
+    { content: 'OP' + ' '.repeat(300) + '教程', from: 10, to: 40 },
+  ] });
+  const calls = mockFetch(t, pages, pages, response);
+  assert.deepEqual((await fetchSkip(video)).chapters, []);
+  const result = await fetchSkip(video, opts);
+  assert.deepEqual(result.chapters, [chapter, { content: '', from: 10, to: 40 }]);
+  assert.deepEqual(result.segments, []);
+  assert.equal(result.bvid, video.id);
+  assert.equal(result.cid, 20);
+  assert.equal(result.user, undefined);
+  assert.equal(calls[2].pathname, '/x/player/v2');
+  assert.deepEqual(calls[2].params, { bvid: video.id, cid: '20' });
+  assert.equal(calls[2].credentials, 'omit');
+  assert.equal((await fetchSkip(video, opts)).cached, true);
+  assert.deepEqual((await fetchSkip(video)).chapters, []);
+});
+
+test('av 投稿按 aid 与当前 P 的 cid 校验，失败仅影响章节，不缓存', async (t) => {
+  const av = { ...video, id: 'av10', page: 2 };
+  const right = { cid: 22, aid: 10 };
+  const calls = mockFetch(t, pages, points({ ...right, aid: 11 }), pages, points({ ...right, cid: 20 }),
+    pages, points({ ...right, view_points: Array(501).fill(chapter) }), pages, points(right));
+  for (let i = 0; i < 3; i++) {
+    const result = await fetchSkip(av, { chapters: true });
+    assert.equal(result.ok, true);
+    assert.equal(result.aid, 10);
+    assert.equal(result.cid, 22);
+    assert.equal(result.duration, 601);
+    assert.equal(result.partial, true);
+    assert.match(result.hint, /章节/);
+    assert.deepEqual(result.chapters, []);
+  }
+  assert.deepEqual((await fetchSkip(av, { chapters: true })).chapters, [chapter]);
+  assert.deepEqual(calls[1].params, { aid: '10', cid: '22' });
+});
+
+test('拒绝错误 BV、缺失 cid、异常时间，正常缺章节只给提示', async (t) => {
+  mockFetch(t, pages, points({ bvid: 'BVABCD' }), pages, points({ cid: undefined }),
+    pages, points({ view_points: [{ ...chapter, from: null }] }), pages, points({ view_points: undefined }));
+  for (let i = 0; i < 3; i++) {
+    const result = await fetchSkip(video, { chapters: true });
+    assert.equal(result.partial, true);
+    assert.deepEqual(result.chapters, []);
+  }
+  const empty = await fetchSkip(video, { chapters: true });
+  assert.equal(empty.error, undefined);
+  assert.match(empty.hint, /没有/);
+  assert.deepEqual(empty.chapters, []);
+});
+
+test('主请求和章节请求超时均会中止，章节超时保留投稿信息', async (t) => {
+  const waits = [];
+  const hung = ({ signal }) => new Promise((resolve, reject) => {
+    signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    queueMicrotask(waits.at(-1).abort);
+  });
+  mockFetch(t, hung, pages, hung);
+  t.mock.method(globalThis, 'setTimeout', (abort, ms) => waits.push({ abort, ms }));
+  t.mock.method(globalThis, 'clearTimeout', () => {});
+  assert.match((await fetchSkip(ep)).error, /超时/);
+  const result = await fetchSkip(video, { chapters: true });
+  assert.equal(result.ok, true);
+  assert.equal(result.cid, 20);
+  assert.match(result.error, /超时/);
+  assert.ok(waits.at(-1).ms <= 3000);
+});
+
+test('匿名查询分组仅返回校验后的合集、投稿号和当前分 P 编号', async (t) => {
+  const calls = mockFetch(t, view({ season_id: 8, ugc_season: { id: '8' }, pages: [...pages.data].reverse() }),
+    view({ ugc_season: { id: 8 } }), view({ season_id: 9 }));
+  const second = { ...video, page: 2 };
+  const [first, same] = await Promise.all([fetchVideoGroup(second, 22), fetchVideoGroup(second, '22')]);
+  assert.deepEqual(first, { ok: true, group: 'collection:8', aid: 18, cid: 22 });
+  assert.deepEqual(same, first);
+  assert.equal((await fetchVideoGroup(second, 22)).cached, true);
+  assert.equal((await fetchVideoGroup(video, 20)).group, first.group);
+  assert.equal((await fetchVideoGroup(second, 22, { force: true })).group, 'collection:9');
+  assert.equal((await fetchVideoGroup(second, 22)).group, 'collection:9');
+  for (const call of calls) {
+    assert.equal(call.pathname, '/x/web-interface/view');
+    assert.equal(call.credentials, 'omit');
+    assert.equal(call.cache, 'no-store');
+    assert.deepEqual(call.params, { bvid: video.id });
+  }
+});
+
+test('无合集时仅同一投稿分 P 共用分组，BV 和 av 会归一，不按 UP 主合并', async (t) => {
+  const other = { ...video, id: 'av19' };
+  const calls = mockFetch(t, view(), view({ season_id: 0 }), view({ aid: 19, season_id: '0' }));
+  assert.equal((await fetchVideoGroup(video, 20)).group, 'video:18');
+  assert.equal((await fetchVideoGroup({ ...video, id: 'av18', page: 2 }, 22)).group, 'video:18');
+  assert.equal((await fetchVideoGroup(other, 20)).group, 'video:19');
+  assert.deepEqual(calls.slice(1).map((c) => c.params), [{ aid: '18' }, { aid: '19' }]);
+});
+
+test('分组拒绝错号、错误或重复分 P、旧 cid、合集冲突和异常响应，失败允许重试', async (t) => {
+  const errors = [
+    view({ bvid: 'BVABCD' }), view({ aid: 0 }), view({ pages: undefined }), view({ pages: [{ cid: 20 }] }),
+    view({ pages: [{ page: 1, cid: 22 }] }), view({ pages: [...pages.data, pages.data[0]] }),
+    view({ season_id: 5, ugc_season: { id: 6 } }), view({ season_id: '9x' }),
+    new Error('offline'), { code: -404, message: 'missing' },
+  ];
+  mockFetch(t, ...errors, view(), view(), view(), view());
+  for (const ignored of errors) {
+    const result = await fetchVideoGroup(video, 20);
+    assert.equal(result.ok, false);
+    assert.ok(result.error);
+    assert.equal(result.group, undefined);
+  }
+  assert.equal((await fetchVideoGroup(video, 20)).ok, true);
+  assert.match((await fetchVideoGroup(video, 22)).error, /cid/);
+  assert.match((await fetchVideoGroup({ ...video, page: 2 }, 20)).error, /分 P/);
+  assert.match((await fetchVideoGroup({ ...video, id: 'av19' }, 20)).error, /投稿编号/);
+});
+
+test('分组拒绝不完整请求和非普通投稿，校验失败不联网', async (t) => {
+  mockFetch(t);
+  for (const cid of [0, -1, null, undefined, '22x', true, {}, []]) {
+    assert.equal((await fetchVideoGroup(video, cid)).ok, false);
+  }
+  for (const item of [null, ep, ss, { ...video, page: 0 }, { ...video, id: 'x' }, { ...video, id: ['BVabc'] }]) {
+    assert.equal((await fetchVideoGroup(item, 20)).ok, false);
+  }
+});
+
+test('后台按清单顺序补注入，并透传强制刷新、章节选项和独立分组查询', async (t) => {
+  const files = ['lib/parse.js', 'lib/rules.js', 'content/engine.js', 'content/panel.js', 'content/content.js'];
+  const main = ['content/main-world.js'];
+  const sent = [];
+  let listener;
+  const before = globalThis.chrome;
+  t.after(() => {
+    if (before === undefined) delete globalThis.chrome;
+    else globalThis.chrome = before;
+  });
+  globalThis.chrome = {
+    runtime: {
+      getManifest: () => ({ content_scripts: [{ world: 'MAIN', js: main }, { js: files, matches: [] }] }),
+      onMessage: { addListener: (fn) => { listener = fn; } },
+      onInstalled: { addListener: () => {} },
+    },
+    scripting: { executeScript: async ({ files }) => { if (files) sent.push(files); return []; } },
+  };
+  mockFetch(t, pages, points(), pages, points({ view_points: [] }), view({ season_id: 9 }), view());
+  await import('../background.js');
+  const send = (msg) => new Promise((resolve) => assert.equal(listener(msg, {}, resolve), true));
+  assert.equal((await send({ cmd: 'ensureInjected', tabId: 17 })).injected, true);
+  assert.deepEqual(sent, [main, files]);
+  const msg = { cmd: 'getSkip', media: video, chapters: true };
+  assert.deepEqual((await send(msg)).chapters, [chapter]);
+  assert.equal((await send(msg)).cached, true);
+  assert.deepEqual((await send({ ...msg, force: true })).chapters, []);
+  const group = { cmd: 'getVideoGroup', media: video, cid: 20 };
+  assert.equal((await send(group)).group, 'collection:9');
+  assert.equal((await send(group)).cached, true);
+  assert.equal((await send({ ...group, force: true })).group, 'video:18');
+});

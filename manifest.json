@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "B站 OP/ED 跳过助手",
-  "version": "1.3.0",
-  "description": "自动或手动跳过哔哩哔哩视频的片头(OP)与片尾(ED)：番剧/影视读取官方分段数据，普通视频可手动标记并记忆。",
+  "version": "1.5.2",
+  "description": "自动或手动跳过哔哩哔哩视频的片头(OP)与片尾(ED)：番剧/影视读取官方分段数据，普通视频支持章节识别、跨集音频和画面匹配及手动标记。",
   "minimum_chrome_version": "111",
   "icons": {
     "16": "icons/icon16.png",
@@ -48,7 +48,7 @@
         "*://www.bilibili.com/medialist/*",
         "*://www.bilibili.com/cheese/play/*"
       ],
-      "js": ["lib/parse.js", "content/content.js"],
+      "js": ["lib/parse.js", "lib/rules.js", "lib/fingerprint.js", "content/sampler.js", "content/learning.js", "content/engine.js", "content/panel.js", "content/content.js"],
       "run_at": "document_idle",
       "all_frames": false
     }

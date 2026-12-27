@@ -1,12 +1,13 @@
 {
   "name": "bili-op-ed-skipper",
-  "version": "1.3.0",
+  "version": "1.5.2",
   "private": true,
   "type": "module",
   "description": "Edge/Chromium 扩展：自动或手动跳过哔哩哔哩视频的 OP / ED",
   "scripts": {
-    "test": "node test/run.mjs",
-    "test:offline": "node test/run.mjs --offline",
-    "check": "node --check background.js && node --check lib/parse.js && node --check lib/bili-api.js && node --check content/content.js && node --check content/main-world.js && node --check popup/popup.js"
+    "test": "npm run test:offline",
+    "test:online": "node test/run.mjs",
+    "test:offline": "node test/run.mjs --offline && node --test test/api.test.mjs test/rules.test.mjs test/engine.test.mjs test/sampler.test.mjs test/fingerprint.test.mjs test/fingerprint-store.test.mjs",
+    "check": "node --check background.js && node --check lib/parse.js && node --check lib/bili-api.js && node --check lib/rules.js && node --check lib/fingerprint.js && node --check lib/fingerprint-store.js && node --check content/sampler.js && node --check content/learning.js && node --check content/engine.js && node --check content/panel.js && node --check content/content.js && node --check content/main-world.js && node --check popup/popup.js"
   }
 }

@@ -1,17 +1,13 @@
-// background.js — MV3 Service Worker：带 cookie 请求 B 站接口 + 补注入内容脚本
-import { fetchSkip } from './lib/bili-api.js';
+// background.js — MV3 Service Worker：按请求类型访问 B 站元数据接口，补注入内容脚本。
+import { fetchSkip, fetchVideoGroup } from './lib/bili-api.js';
+import { fingerprintRequest } from './lib/fingerprint-store.js';
 
-// 与 manifest.content_scripts.matches 保持一致
-const PAGE_PATTERNS = [
-  '*://www.bilibili.com/video/*',
-  '*://www.bilibili.com/bangumi/play/*',
-  '*://www.bilibili.com/list/*',
-  '*://www.bilibili.com/medialist/*',
-  '*://www.bilibili.com/cheese/play/*',
-];
-
-const MAIN_FILES = ['content/main-world.js'];
-const ISOLATED_FILES = ['lib/parse.js', 'content/content.js'];
+// 补注入与首次注入使用同一份清单，保留各世界的依赖加载顺序。
+const scripts = chrome.runtime.getManifest().content_scripts;
+const MAIN_FILES = scripts.find((script) => script.world === 'MAIN').js;
+const { js: ISOLATED_FILES, matches: PAGE_PATTERNS } = scripts.find(
+  (script) => script.world !== 'MAIN' && script.js?.includes('content/content.js'),
+);
 
 async function isInjected(tabId) {
   try {
@@ -70,10 +66,19 @@ async function injectAllOpenTabs() {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return undefined;
 
-  if (msg.cmd === 'getSkip') {
+  if (msg.cmd === 'fp') {
+    fingerprintRequest(msg, sender?.tab?.id).then(sendResponse);
+    return true;
+  }
+
+  if (msg.cmd === 'getSkip' || msg.cmd === 'getVideoGroup') {
     (async () => {
       try {
-        sendResponse(await fetchSkip(msg.media));
+        const force = msg.force === true;
+        const result = msg.cmd === 'getVideoGroup'
+          ? await fetchVideoGroup(msg.media, msg.cid, { force })
+          : await fetchSkip(msg.media, { force, chapters: msg.chapters === true });
+        sendResponse(result);
       } catch (err) {
         sendResponse({ ok: false, error: String((err && err.message) || err) });
       }

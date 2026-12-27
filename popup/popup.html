@@ -13,7 +13,7 @@
           <h1>OP / ED 跳过</h1>
           <p id="subtitle">哔哩哔哩 · 自动 / 手动跳过片头片尾</p>
         </div>
-        <label class="switch" title="总开关">
+        <label class="switch" title="自动跳过总开关，关闭后仍可手动跳过">
           <input type="checkbox" id="enabled" />
           <span class="track"><span class="thumb"></span></span>
         </label>
@@ -76,8 +76,47 @@
       </section>
 
       <section class="card">
-        <h2>固定时长兜底</h2>
-        <p class="note">普通投稿没有官方分段时，按固定秒数跳过。0 = 关闭。</p>
+        <h2>无章节投稿 · 跨集识别</h2>
+        <label class="row clickable">
+          <span>音频指纹和画面匹配</span>
+          <select id="ugcFingerprint">
+            <option value="off">关闭</option>
+            <option value="suggest">学习并提示</option>
+            <option value="auto">自动跳过 · 快速</option>
+            <option value="cautious">自动跳过 · 延长确认</option>
+          </select>
+        </label>
+        <p class="note">强匹配约 4 秒可跳。若开头几秒相同、后面内容经常变化，请选延长确认或仅提示。</p>
+        <p class="note">只分析正在播放的首尾，指纹保存在本机。看完两集重复段后，第三集可提前识别。第一集边看边标记，第二集就能尝试。</p>
+        <p id="fp-status" class="note" role="status"></p>
+        <div id="fp-group" hidden>
+          <label class="row">
+            <span>本投稿所属系列</span>
+            <input type="text" id="fp-alias" maxlength="32" autocomplete="off" placeholder="自动按合集或分 P" />
+          </label>
+          <p class="note">独立投稿可填写相同系列名一起学习。清空名称后保存可恢复自动分组。</p>
+          <div class="actions">
+            <button class="btn ghost wide" id="fp-save">保存系列名</button>
+          </div>
+        </div>
+        <div class="actions">
+          <button class="btn ghost danger wide" id="fp-clear">关闭并清空本地指纹</button>
+        </div>
+        <p id="fp-note" class="note" role="status"></p>
+      </section>
+
+      <section class="card">
+        <h2>普通投稿 · 章节与固定时长</h2>
+        <label class="row clickable">
+          <span>识别片头片尾章节</span>
+          <select id="ugcChapters">
+            <option value="suggest">仅提示</option>
+            <option value="auto">自动跳过</option>
+            <option value="off">关闭</option>
+          </select>
+        </label>
+        <p class="note">按当前分 P 查询章节。只识别标题明确、位置和长度合理的片头片尾。</p>
+        <p class="note">固定秒数仅用于普通投稿。设为 0 关闭，开启后优先于「仅提示」。</p>
         <label class="row clickable">
           <span>片头秒数</span>
           <input type="number" min="0" max="600" step="1" id="fixedOpSec" />
@@ -123,7 +162,7 @@
       </section>
 
       <footer class="foot">
-        番剧 / 影视读取 B 站官方片头片尾数据；普通视频请用面板手动标记，标记会按视频记住。
+        番剧读取官方分段。普通投稿可用章节或手动标记。单集标记须主动套用才会共享给整季。
       </footer>
     </div>
     <script src="../lib/parse.js"></script>
