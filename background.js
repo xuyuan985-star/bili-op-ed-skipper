@@ -1,5 +1,6 @@
 // background.js — MV3 Service Worker：按请求类型访问 B 站元数据接口，补注入内容脚本。
 import { fetchSkip, fetchVideoGroup } from './lib/bili-api.js';
+import { editMarks } from './lib/mark-store.js';
 import { fingerprintRequest } from './lib/fingerprint-store.js';
 
 // 补注入与首次注入使用同一份清单，保留各世界的依赖加载顺序。
@@ -66,19 +67,24 @@ async function injectAllOpenTabs() {
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return undefined;
 
+  if (msg.cmd === 'editMarks') {
+    editMarks(msg).then(sendResponse);
+    return true;
+  }
+
   if (msg.cmd === 'fp') {
     fingerprintRequest(msg, sender?.tab?.id).then(sendResponse);
     return true;
   }
 
-  if (msg.cmd === 'getSkip' || msg.cmd === 'getVideoGroup') {
+  if (msg.cmd === 'getSkip' || msg.cmd === 'getVideoGroup' || msg.cmd === 'prefetch') {
     (async () => {
       try {
-        const force = msg.force === true;
+        const force = msg.cmd !== 'prefetch' && msg.force === true;
         const result = msg.cmd === 'getVideoGroup'
           ? await fetchVideoGroup(msg.media, msg.cid, { force })
           : await fetchSkip(msg.media, { force, chapters: msg.chapters === true });
-        sendResponse(result);
+        sendResponse(msg.cmd === 'prefetch' ? { ok: result.ok && !result.partial } : result);
       } catch (err) {
         sendResponse({ ok: false, error: String((err && err.message) || err) });
       }

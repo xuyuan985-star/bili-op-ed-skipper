@@ -9,12 +9,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { findBrowser } from './lib/browser.mjs';
+import { findBrowser, debugPort, locateExtension } from './lib/browser.mjs';
 
 const EDGE = findBrowser();
 const EXT_DIR = process.env.BILI_OPED_EXT_DIR || fileURLToPath(new URL('..', import.meta.url));
-const PROFILE = path.join(os.tmpdir(), 'bili-oped-late-profile');
-const PORT = 9336;
+const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-oped-late-profile-'));
+let PORT;
 const PAGE_URL = process.argv[2] || 'https://www.bilibili.com/bangumi/play/ep113829';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -91,12 +91,11 @@ async function evaluate(client, expression) {
   return res && res.result ? res.result.value : undefined;
 }
 
-rmrf(PROFILE);
 const child = spawn(
   EDGE,
   [
     `--user-data-dir=${PROFILE}`,
-    `--remote-debugging-port=${PORT}`,
+    `--remote-debugging-port=0`,
     '--enable-unsafe-extension-debugging',
     '--no-first-run',
     '--no-default-browser-check',
@@ -111,6 +110,7 @@ async function shutdown() {
   if (closed) return;
   closed = true;
   try {
+    if (!PORT) throw new Error('调试端口尚未建立');
     const version = await fetch(`http://127.0.0.1:${PORT}/json/version`).then((r) => r.json());
     const browser = await connect(version.webSocketDebuggerUrl);
     await browser.send('Browser.close');
@@ -128,6 +128,7 @@ async function shutdown() {
 }
 
 try {
+  PORT = await debugPort(PROFILE, child);
   const version = await waitFor(async () => {
     try {
       const res = await fetch(`http://127.0.0.1:${PORT}/json/version`);
@@ -224,7 +225,7 @@ try {
   // ---------- 4. 弹窗调用的 ensureInjected 消息路径 ----------
   console.log('\n== 验证 ensureInjected 消息（弹窗路径） ==');
   const swTargets = await fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json());
-  const sw = swTargets.find((t) => /background\.js$/i.test(String(t.url || '')) && t.type === 'service_worker');
+  const sw = await locateExtension(swTargets, EXT_DIR, connect, evaluate);
   check('找到扩展 service worker', !!sw, sw ? sw.url : 'not found');
 
   if (sw) {

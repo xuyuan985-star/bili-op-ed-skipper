@@ -1,171 +1,159 @@
-<!DOCTYPE html>
+<!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="utf-8" />
-    <title>B站 OP/ED 跳过助手</title>
-    <link rel="stylesheet" href="popup.css" />
-  </head>
-  <body>
-    <div class="app">
-      <header class="head">
-        <div class="logo">OP</div>
-        <div class="head-text">
-          <h1>OP / ED 跳过</h1>
-          <p id="subtitle">哔哩哔哩 · 自动 / 手动跳过片头片尾</p>
-        </div>
-        <label class="switch" title="自动跳过总开关，关闭后仍可手动跳过">
-          <input type="checkbox" id="enabled" />
-          <span class="track"><span class="thumb"></span></span>
-        </label>
-      </header>
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>B 站片头片尾跳过助手</title>
+  <link rel="stylesheet" href="popup.css">
+  <script defer src="../lib/parse.js"></script>
+  <script defer src="../lib/marks.js"></script>
+  <script defer src="popup.js"></script>
+</head>
+<body>
+  <main class="app">
+    <header>
+      <svg class="logo" viewBox="0 0 32 32" aria-hidden="true">
+        <rect width="32" height="32" rx="10" fill="currentColor"/>
+        <path d="M8 10a1 1 0 0 1 1.55-.82l8.75 5.7a1.4 1.4 0 0 1 0 2.24l-8.75 5.7A1 1 0 0 1 8 22Z" fill="white"/>
+        <path d="M23 10v12" stroke="white" stroke-width="3" stroke-linecap="round"/>
+      </svg>
+      <h1>片头片尾助手</h1>
+      <label class="master"><span id="subtitle">自动跳过</span><input type="checkbox" id="enabled" role="switch" title="关闭后仍可手动跳过"></label>
+    </header>
 
-      <section class="card" id="status-card">
-        <div class="row">
-          <span class="k">当前页面</span>
-          <span class="v" id="state-media">检测中…</span>
-        </div>
-        <div class="row">
-          <span class="k">识别区间</span>
-          <span class="v" id="state-segments">—</span>
-        </div>
-        <div class="row">
-          <span class="k">进度</span>
-          <span class="v" id="state-time">—</span>
-        </div>
-        <div class="actions">
-          <button class="btn" id="btn-skip-op">跳过 OP</button>
-          <button class="btn" id="btn-skip-ed">跳过 ED</button>
-          <button class="btn ghost" id="btn-toggle">禁用本视频</button>
-          <button class="btn ghost" id="btn-clear">清除本页标记</button>
-          <button class="btn ghost wide" id="btn-rescan">重新识别</button>
-        </div>
-        <p class="note" id="state-note"></p>
-      </section>
+    <section id="status-card" aria-label="当前视频">
+      <div class="row">
+        <strong id="state-media">正在读取视频…</strong>
+        <span id="state-time"></span>
+      </div>
+      <progress id="state-progress" value="0" max="1" aria-label="播放进度"></progress>
+      <div id="state-segments" class="split">
+        <button id="btn-skip-op" title="跳过片头 OP（Alt+O）" disabled><b>跳过片头</b><span id="range-op">未识别</span><small id="source-op"></small></button>
+        <button id="btn-skip-ed" title="跳过片尾 ED（Alt+E）" disabled><b>跳过片尾</b><span id="range-ed">未识别</span><small id="source-ed"></small></button>
+      </div>
+      <p id="state-note" class="note"></p>
+      <div class="tools" id="page-tools">
+        <button id="btn-rescan">重新识别</button>
+        <button id="btn-toggle" disabled>禁用本视频</button>
+        <button id="btn-clear" disabled>清除标记</button>
+        <button id="btn-series" hidden>套用本季</button>
+      </div>
+    </section>
+    <p id="error-note" role="alert" class="note warn"></p>
 
-      <section class="card">
-        <h2>自动跳过</h2>
-        <label class="row clickable">
-          <span>跳过片头 OP</span>
-          <input type="checkbox" class="cb" id="autoSkipOp" />
-        </label>
-        <label class="row clickable">
-          <span>跳过片尾 ED</span>
-          <input type="checkbox" class="cb" id="autoSkipEd" />
-        </label>
-        <label class="row clickable">
-          <span>片尾到了怎么办</span>
-          <select id="edAction">
-            <option value="jump">跳到片尾结束</option>
-            <option value="next">直接切下一集</option>
-            <option value="pause">停在片尾开头</option>
-          </select>
-        </label>
-        <label class="row clickable">
-          <span>延迟触发</span>
-          <select id="delaySec">
-            <option value="0">立即</option>
-            <option value="1">1 秒后</option>
-            <option value="3">3 秒后</option>
-            <option value="5">5 秒后</option>
-          </select>
-        </label>
-        <label class="row clickable">
-          <span>优先使用我的手动标记</span>
-          <input type="checkbox" class="cb" id="preferManual" />
-        </label>
-      </section>
+    <nav role="tablist" aria-label="设置分类">
+      <button role="tab" id="tab-btn-skip" aria-controls="tab-skip" aria-selected="true">跳过</button>
+      <button role="tab" id="tab-btn-look" aria-controls="tab-look" aria-selected="false" tabindex="-1">外观</button>
+      <button role="tab" id="tab-btn-data" aria-controls="tab-data" aria-selected="false" tabindex="-1">数据</button>
+    </nav>
 
-      <section class="card">
-        <h2>无章节投稿 · 跨集识别</h2>
-        <label class="row clickable">
-          <span>音频指纹和画面匹配</span>
-          <select id="ugcFingerprint">
-            <option value="off">关闭</option>
-            <option value="suggest">学习并提示</option>
-            <option value="auto">自动跳过 · 快速</option>
-            <option value="cautious">自动跳过 · 延长确认</option>
-          </select>
-        </label>
-        <p class="note">强匹配约 4 秒可跳。若开头几秒相同、后面内容经常变化，请选延长确认或仅提示。</p>
-        <p class="note">只分析正在播放的首尾，指纹保存在本机。看完两集重复段后，第三集可提前识别。第一集边看边标记，第二集就能尝试。</p>
+    <section id="tab-skip" role="tabpanel" aria-labelledby="tab-btn-skip">
+      <div class="group">
+        <div class="split">
+          <label>跳过片头<input type="checkbox" id="autoSkipOp" role="switch"></label>
+          <label>跳过片尾<input type="checkbox" id="autoSkipEd" role="switch"></label>
+        </div>
+        <div class="split">
+          <label>片尾<select id="edAction">
+            <option value="jump">跳到结束</option><option value="next">切下一集</option><option value="pause">暂停播放</option>
+          </select></label>
+          <label>触发<select id="delaySec">
+            <option value="0">立即</option><option value="1">1 秒后</option><option value="3">3 秒后</option><option value="5">5 秒后</option>
+          </select></label>
+        </div>
+        <div class="split">
+          <label>手动标记优先<input type="checkbox" id="preferManual" role="switch"></label>
+          <label title="接近片尾时，提前查询下一集或下一 P 的分段信息">预取下一集<input type="checkbox" id="prefetchNext" role="switch"></label>
+        </div>
+      </div>
+      <div class="group">
+        <h2>普通投稿</h2>
+        <label>片头片尾章节<select id="ugcChapters">
+          <option value="suggest">仅提示</option><option value="auto">自动跳过</option><option value="off">关闭</option>
+        </select></label>
+        <label>跨集音画识别<select id="ugcFingerprint">
+          <option value="off">关闭</option><option value="suggest">学习并提示</option>
+          <option value="auto">自动跳过 · 快速</option><option value="cautious">自动跳过 · 延长确认</option>
+        </select></label>
         <p id="fp-status" class="note" role="status"></p>
         <div id="fp-group" hidden>
-          <label class="row">
-            <span>本投稿所属系列</span>
-            <input type="text" id="fp-alias" maxlength="32" autocomplete="off" placeholder="自动按合集或分 P" />
-          </label>
-          <p class="note">独立投稿可填写相同系列名一起学习。清空名称后保存可恢复自动分组。</p>
-          <div class="actions">
-            <button class="btn ghost wide" id="fp-save">保存系列名</button>
+          <div class="row">
+            <label for="fp-alias">系列名</label>
+            <input type="text" id="fp-alias" maxlength="32" autocomplete="off" placeholder="留空自动按合集或分 P">
+            <button id="fp-save">保存</button>
           </div>
         </div>
-        <div class="actions">
-          <button class="btn ghost danger wide" id="fp-clear">关闭并清空本地指纹</button>
+        <div class="row">
+          <details id="fp-help">
+            <summary>跨集识别说明</summary>
+            <p class="note">仅分析正在播放的首尾，指纹留在本机。独立投稿可填同一系列名一起学习，清空后保存可恢复自动分组。看完两集重复段后，第三集可提前识别。</p>
+            <p class="note">快速模式在强匹配时约 4 秒可跳。如果只有开头几秒相同，建议选延长确认或仅提示。</p>
+          </details>
+          <button id="fp-clear" class="text danger">关闭并清空指纹</button>
         </div>
         <p id="fp-note" class="note" role="status"></p>
-      </section>
+      </div>
+      <div class="group">
+        <div class="row"><h2>固定时长</h2><small>0 秒关闭，优先于仅提示</small></div>
+        <div class="split">
+          <label>片头（秒）<input type="number" min="0" max="600" step="1" id="fixedOpSec"></label>
+          <label>片尾（秒）<input type="number" min="0" max="600" step="1" id="fixedEdSec"></label>
+        </div>
+      </div>
+    </section>
 
-      <section class="card">
-        <h2>普通投稿 · 章节与固定时长</h2>
-        <label class="row clickable">
-          <span>识别片头片尾章节</span>
-          <select id="ugcChapters">
-            <option value="suggest">仅提示</option>
-            <option value="auto">自动跳过</option>
-            <option value="off">关闭</option>
-          </select>
-        </label>
-        <p class="note">按当前分 P 查询章节。只识别标题明确、位置和长度合理的片头片尾。</p>
-        <p class="note">固定秒数仅用于普通投稿。设为 0 关闭，开启后优先于「仅提示」。</p>
-        <label class="row clickable">
-          <span>片头秒数</span>
-          <input type="number" min="0" max="600" step="1" id="fixedOpSec" />
-        </label>
-        <label class="row clickable">
-          <span>片尾秒数</span>
-          <input type="number" min="0" max="600" step="1" id="fixedEdSec" />
-        </label>
-      </section>
+    <section id="tab-look" role="tabpanel" aria-labelledby="tab-btn-look" hidden>
+      <div class="group spacious">
+        <label>显示播放器悬浮面板<input type="checkbox" id="showPanel" role="switch"></label>
+        <label>面板默认收起<input type="checkbox" id="panelCollapsed" role="switch"></label>
+        <label>显示跳过提示<input type="checkbox" id="showToast" role="switch"></label>
+        <label>全屏时自动收起面板<input type="checkbox" id="autoCollapseFullscreen" role="switch"></label>
+        <label>小窗播放时隐藏面板<input type="checkbox" id="hideInMini" role="switch"></label>
+        <label>面板不透明度<input type="range" min="40" max="100" step="5" id="panelOpacity"><output id="opacity-value" for="panelOpacity">100%</output></label>
+        <div class="row">
+          <span>面板位置</span><button id="btn-reset-pos">恢复默认位置</button>
+        </div>
+        <p class="note" role="status" id="look-note"></p>
+      </div>
+      <div class="group">
+        <h2>播放页快捷键</h2>
+        <dl>
+          <div><dt>跳过片头 / 片尾</dt><dd><kbd>Alt</kbd> + <kbd>O</kbd> / <kbd>E</kbd></dd></div>
+          <div><dt>收起或展开面板</dt><dd><kbd>Alt</kbd> + <kbd>P</kbd></dd></div>
+          <div><dt>标记片头起止</dt><dd><kbd>Alt</kbd> + <kbd>1</kbd> / <kbd>2</kbd></dd></div>
+          <div><dt>标记片尾起止</dt><dd><kbd>Alt</kbd> + <kbd>3</kbd> / <kbd>4</kbd></dd></div>
+        </dl>
+      </div>
+    </section>
 
-      <section class="card">
-        <h2>界面</h2>
-        <label class="row clickable">
-          <span>播放器悬浮面板</span>
-          <input type="checkbox" class="cb" id="showPanel" />
-        </label>
-        <label class="row clickable">
-          <span>跳过时显示提示</span>
-          <input type="checkbox" class="cb" id="showToast" />
-        </label>
-        <div class="hotkeys">
-          <div class="hotkeys-title">热键</div>
-          <div class="hotkeys-grid">
-            <span><kbd>Alt</kbd>+<kbd>O</kbd> 跳 OP</span>
-            <span><kbd>Alt</kbd>+<kbd>E</kbd> 跳 ED</span>
-            <span><kbd>Alt</kbd>+<kbd>P</kbd> 收起面板</span>
-            <span><kbd>Alt</kbd>+<kbd>1</kbd>~<kbd>4</kbd> 标记区间</span>
+    <section id="tab-data" role="tabpanel" aria-labelledby="tab-btn-data" hidden>
+      <div class="group">
+        <div class="row"><h2>本机手动标记</h2><strong id="mark-count">0 条</strong></div>
+        <p class="note">备份包含单集标记和共享规则，不含音画指纹、系列名与偏好设置。</p>
+        <div class="split">
+          <button id="btn-export">复制 JSON</button>
+          <button id="btn-import" class="primary" aria-controls="import-panel" aria-expanded="false">导入 JSON</button>
+        </div>
+        <div id="import-panel" hidden>
+          <textarea id="import-text" rows="4" aria-label="标记 JSON" placeholder="在此粘贴导出的 JSON" spellcheck="false"></textarea>
+          <div class="row">
+            <button id="btn-import-cancel" class="text">取消</button>
+            <button id="btn-import-apply" class="primary">合并标记</button>
           </div>
         </div>
-      </section>
-
-      <section class="card">
-        <h2>手动标记数据</h2>
+        <p id="data-note" class="note" role="status"></p>
+      </div>
+      <div class="group" id="data-help">
+        <h2>合并规则</h2>
+        <p class="note">片头和片尾分开合并。已有区间被替换前会请你确认，相同区间不会重复添加。</p>
+        <p class="note">能定位到单集的旧标记会自动转换。无法确定具体剧集的旧记录将跳过。</p>
+      </div>
+      <div class="group">
         <div class="row">
-          <span class="k">已保存</span>
-          <span class="v" id="mark-count">0 条</span>
+          <span>删除本机全部手动标记</span><button id="btn-wipe" class="danger">全部清空</button>
         </div>
-        <div class="actions">
-          <button class="btn ghost" id="btn-export">导出 JSON</button>
-          <button class="btn ghost danger" id="btn-wipe">全部清空</button>
-        </div>
-        <p class="note" id="data-note"></p>
-      </section>
-
-      <footer class="foot">
-        番剧读取官方分段。普通投稿可用章节或手动标记。单集标记须主动套用才会共享给整季。
-      </footer>
-    </div>
-    <script src="../lib/parse.js"></script>
-    <script src="popup.js"></script>
-  </body>
+      </div>
+    </section>
+  </main>
+</body>
 </html>

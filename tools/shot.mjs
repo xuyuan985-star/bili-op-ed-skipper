@@ -4,13 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { findBrowser } from '../test/lib/browser.mjs';
+import { findBrowser, debugPort, locateExtension } from '../test/lib/browser.mjs';
 
 const EDGE = findBrowser();
 const EXT_DIR = fileURLToPath(new URL('..', import.meta.url));
 const OUT_DIR = path.join(EXT_DIR, 'shots');
-const PROFILE = path.join(os.tmpdir(), 'bili-oped-shot-profile');
-const PORT = 9335;
+const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-oped-shot-profile-'));
+let PORT;
 const PAGE_URL = process.argv[2] || 'https://www.bilibili.com/bangumi/play/ep113829';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -72,14 +72,13 @@ async function shoot(client, file, clip) {
   console.log('  已保存', file);
 }
 
-rmrf(PROFILE);
 const child = spawn(
   EDGE,
   [
     `--user-data-dir=${PROFILE}`,
     `--load-extension=${EXT_DIR}`,
     `--disable-extensions-except=${EXT_DIR}`,
-    `--remote-debugging-port=${PORT}`,
+    `--remote-debugging-port=0`,
     '--no-first-run',
     '--no-default-browser-check',
     '--mute-audio',
@@ -90,6 +89,7 @@ const child = spawn(
 );
 
 try {
+  PORT = await debugPort(PROFILE, child);
   let version = null;
   for (let i = 0; i < 60 && !version; i++) {
     try {
@@ -151,9 +151,7 @@ try {
   }
 
   const list = await fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json());
-  const ext =
-    list.find((t) => /^chrome-extension:\/\/[a-z]+\/background\.js$/i.test(String(t.url || ''))) ||
-    list.find((t) => String(t.url || '').startsWith('chrome-extension://'));
+  const ext = await locateExtension(list, EXT_DIR, connect, evaluate);
   if (ext) {
     const extId = new URL(ext.url).host;
     const popupUrl = `chrome-extension://${extId}/popup/popup.html`;
@@ -163,16 +161,25 @@ try {
     }).then((r) => r.json());
     const pc = await connect(popup.webSocketDebuggerUrl);
     await pc.send('Runtime.enable');
-    await pc.send('Emulation.setDeviceMetricsOverride', { width: 328, height: 860, deviceScaleFactor: 2, mobile: false });
-    await sleep(1200);
-    await shoot(pc, path.join(OUT_DIR, 'popup.png'));
+    await sleep(600);
+    const width = await evaluate(pc, 'document.body.offsetWidth');
+    await pc.send('Emulation.setDeviceMetricsOverride', { width, height: 600, deviceScaleFactor: 2, mobile: false });
+    for (const tab of ['skip', 'look', 'data']) {
+      await evaluate(pc, 'document.getElementById("tab-btn-' + tab + '").click()');
+      await sleep(200);
+      const height = await evaluate(pc, 'document.body.scrollHeight');
+      await shoot(pc, path.join(OUT_DIR, tab === 'skip' ? 'popup.png' : 'popup-' + tab + '.png'),
+        { x: 0, y: 0, width, height });
+    }
     pc.close();
   }
   client.close();
 } catch (err) {
-  console.log('异常', err);
+  console.error('异常', err);
+  process.exitCode = 1;
 } finally {
   try {
+    if (!PORT) throw new Error('调试端口尚未建立');
     const version = await fetch(`http://127.0.0.1:${PORT}/json/version`).then((r) => r.json());
     const browser = await connect(version.webSocketDebuggerUrl);
     await browser.send('Browser.close');

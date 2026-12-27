@@ -23,6 +23,63 @@ test('严格解析链接，错误分 P 和损坏的集号不回落到首集', ()
   assert.equal(parse('bangumi/play/ss7/?p=2').page, 2);
 });
 
+test('列表链接按入口选取当前投稿，oid 只接受明确的视频类型', () => {
+  const bv = parse('video/BV1ABc?p=3');
+  const av = parse('video/av123');
+  assert.deepEqual(parse('s/video/BV1ABc?p=3'), bv);
+  assert.deepEqual(parse('video/?bvid=BV1ABc&p=3'), bv);
+  assert.deepEqual(parse('video/?aid=123'), av);
+  assert.deepEqual(parse('medialist/play/ml8/av123/BV1ABc/?aid=999&p=3'), bv);
+  assert.deepEqual(parse('medialist/play/ml8/av123?bvid=BVother'), av);
+  assert.deepEqual(parse('medialist/play/ml8?oid=123&otype=2'), av);
+  assert.deepEqual(parse('list/watchlater/av123?bvid=BV1ABc&oid=456&otype=2&p=3'), bv);
+  assert.deepEqual(parse('list/9/BVother?aid=123&oid=456&otype=2'), av);
+  assert.deepEqual(parse('list/9?oid=123&otype=2'), av);
+  assert.deepEqual(parse('list/9/av123'), av);
+  assert.deepEqual(parse('list/9/BV1ABc?p=3'), bv);
+  for (const path of [
+    'list/9?oid=123', 'list/9?oid=123&otype=1', 'list/9?oid=0&otype=2',
+    'list/9?oid=123&otype=2&otype=1', 'list/9?oid=123&oid=456&otype=2', 'list/9?aid=1&aid=2',
+    'list/9?bvid=BVone&bvid=BVtwo', 'list/9?aid=123&p=1&p=2', 'medialist/play/ml8/xaV123',
+    'medialist/play/ml8/av123xx', 'medialist/play/ml8/av0', 's/video/av0', 'other?oid=1&otype=2',
+  ]) assert.equal(parse(path), null, path);
+  assert.equal(parseMedia('https://www.bilibili.com.example.org/list/?oid=123&otype=2'), null);
+});
+
+test('ss 显式剧集优先，换集切换导航键，标记只绑定已核实的 ep', () => {
+  const a = parse('bangumi/play/ss7?ep_id=101&next_ep_id=108&p=4');
+  const alias = parse('bangumi/play/ss7?epId=101&ep_id=101&nextEpId=109&p=2');
+  const b = parse('bangumi/play/ss7?epId=102&p=4');
+  const info = { ok: true, epId: 101, seasonId: 7 };
+  assert.equal(a.epId, '101');
+  assert.equal(a.nextEpId, '108');
+  assert.equal(alias.nextEpId, '109');
+  assert.equal(routeKey(a), routeKey(alias));
+  assert.notEqual(routeKey(a), routeKey(b));
+  assert.notEqual(routeKey(a), routeKey(parse('bangumi/play/ss7?p=101')));
+  assert.notEqual(routeKey(a), routeKey(parse('bangumi/play/ss8?epId=101')));
+  assert.equal(matchesRoute(a, info), true);
+  assert.equal(resolveMedia(a, info).key, ep.key);
+  assert.equal(matchesRoute(b, info), false);
+  assert.equal(resolveMedia(b, info).key, '');
+  assert.equal(resolveMedia(a, { ...info, seasonId: 8 }).key, '');
+  assert.equal(resolveMedia(a, { ...info, ok: false }).key, '');
+  assert.equal(resolveMedia(a, {}).key, '');
+  assert.equal(parse('bangumi/play/ep101?ep_id=102&nextEpId=104').nextEpId, '104');
+  assert.equal(routeKey(parse('bangumi/play/ep101?ep_id=102')), routeKey(ep));
+});
+
+test('损坏或冲突的 ep_id 不回退；错误的下一集提示只需忽略预取', () => {
+  for (const query of ['ep_id=', 'epId=0', 'ep_id=-1', 'epId=102x', 'ep_id=101&epId=102', 'ep_id=1&ep_id=2']) {
+    assert.equal(parse('bangumi/play/ss7?p=1&' + query), null);
+  }
+  for (const query of ['next_ep_id=0', 'nextEpId=x', 'nextEpId=103&next_ep_id=102']) {
+    const route = parse('bangumi/play/ss7?epId=101&' + query);
+    assert.equal(route.epId, '101');
+    assert.equal(route.nextEpId, null);
+  }
+});
+
 test('清除无效范围，0 秒是合法起点', () => {
   for (const from of [null, false, '', '  ', -1, NaN, Infinity, []]) {
     assert.equal(normalizeRange({ from, to: 30 }, 'op'), null);

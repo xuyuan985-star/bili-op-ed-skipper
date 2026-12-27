@@ -123,7 +123,86 @@ def check_native(page):
     print('PASS native HTMLVideoElement seek and replay on a silent local test video')
 
 
-def check(context, native):
+def check_tabs(popup, page, worker, screenshots):
+    # 窗口高度接近浏览器扩展弹窗上限。小窗口时保留独立的选项卡滚动区域。
+    popup.set_viewport_size({'width': 364, 'height': 600})
+    page.bring_to_front()
+    popup.reload()
+    expect(popup.locator('#fp-alias')).to_have_value('本地测试系列')
+    for key in ('skip', 'look', 'data'):
+        popup.locator('#tab-btn-' + key).click()
+        tab = popup.locator('#tab-' + key)
+        expect(tab).to_be_visible()
+        expect(popup.locator('[role=tabpanel]:visible')).to_have_count(1)
+        popup.wait_for_function("async key => (await chrome.storage.local.get('popupTab')).popupTab === key", arg=key)
+        assert popup.evaluate("document.documentElement.scrollWidth <= innerWidth")
+        assert tab.evaluate('node => node.scrollWidth <= node.clientWidth'), key
+        if screenshots:
+            screenshots.mkdir(parents=True, exist_ok=True)
+            popup.locator('.app').screenshot(path=screenshots / (key + '.png'), animations='disabled')
+        if key == 'skip':
+            expect(popup.locator('#prefetchNext')).to_be_checked()
+            popup.locator('#prefetchNext').uncheck()
+            popup.wait_for_function("async () => (await chrome.storage.sync.get('prefetchNext')).prefetchNext === false")
+        if key == 'look':
+            page.locator('#collapse').click()
+            expect(popup.locator('#panelCollapsed')).to_be_checked()
+            popup.locator('#panelCollapsed').uncheck()
+            expect(page.locator('#card')).to_be_visible()
+            opacity = popup.locator('#panelOpacity')
+            opacity.press('ArrowLeft')
+            popup.wait_for_function("async () => (await chrome.storage.sync.get('panelOpacity')).panelOpacity === 0.95")
+            worker.evaluate("() => chrome.storage.sync.set({panelPos:{x:0.24,y:0.88}})")
+            popup.locator('#btn-reset-pos').click()
+            popup.wait_for_function("async () => (await chrome.storage.sync.get({panelPos:null})).panelPos === null")
+    popup.reload()
+    expect(popup.locator('#tab-data')).to_be_visible()
+    popup.locator('#btn-import').click()
+    source = popup.locator('#import-text')
+    apply = popup.locator('#btn-import-apply')
+    source.fill('{"ep:99":{"op":{"from":11,"to":10}}}')
+    apply.click()
+    expect(popup.locator('#data-note')).to_contain_text('终点')
+    source.fill('{"v:bvanother:p1":{"ed":{"from":40,"to":50},"op":{"from":2,"to":7}},'
+                '"ss:9@36":{"op":{"from":2,"to":15}},"ss:10":{"op":{"from":2,"to":15}}}')
+    apply.click()
+    expect(apply).to_contain_text('确认覆盖')
+    before = worker.evaluate("async () => (await chrome.storage.local.get('marks')).marks")
+    assert before == {'v:bvanother:p1': {'op': {'from': 1, 'to': 5}}}, before
+    apply.click()
+    expect(popup.locator('#data-note')).to_contain_text('跳过 1 条')
+    after = worker.evaluate("async () => (await chrome.storage.local.get('marks')).marks")
+    assert sorted(after) == ['ep:36', 'v:bvanother:p1'], after
+    assert after['v:bvanother:p1'] == {'op': {'from': 2, 'to': 7}, 'ed': {'from': 40, 'to': 50}}, after
+    if screenshots:
+        page.bring_to_front()
+        page.locator('#card').screenshot(path=screenshots / 'panel.png', animations='disabled')
+        page.locator('#details-toggle').click()
+        page.locator('#card').screenshot(path=screenshots / 'expanded.png', animations='disabled')
+    print('PASS MV3 tab memory, appearance, opt-out, JSON validation, legacy migration and merge confirmation')
+
+    # 用内容脚本实际发送写入指令，再从弹窗清除，确保不覆盖刚导入的其他条目。
+    page.bring_to_front()
+    page.eval_on_selector('video', "v => v.dataset.time = '100'")
+    page.keyboard.press('Alt+1')
+    expect(page.locator('#mark-label')).to_contain_text('01:40')
+    page.eval_on_selector('video', "v => v.dataset.time = '150'")
+    page.keyboard.press('Alt+2')
+    expect(page.locator('#range-op')).to_contain_text('02:30')
+    expect(popup.locator('#mark-count')).to_contain_text('3 条')
+    expect(popup.locator('#source-op')).to_contain_text('我的标记')
+    popup.locator('#btn-clear').click()
+    expect(popup.locator('#mark-count')).to_contain_text('2 条')
+    assert worker.evaluate("async () => (await chrome.storage.local.get('marks')).marks") == after
+    popup.locator('#btn-wipe').click()
+    assert worker.evaluate("async () => (await chrome.storage.local.get('marks')).marks") == after
+    popup.locator('#btn-wipe').click()
+    expect(popup.locator('#mark-count')).to_contain_text('0 条')
+    assert worker.evaluate("async () => (await chrome.storage.local.get('marks')).marks") == {}
+    print('PASS MV3 worker serializes marking, clearing one video and confirmed wipe')
+
+
+def check(context, native, screenshots):
     context.route('**/*', offline)
     worker = next(iter(context.service_workers), None) or context.wait_for_event('serviceworker')
     popup_url = worker.evaluate(SETUP)
@@ -165,6 +244,8 @@ def check(context, native):
     assert page.evaluate('window.seeks') == []
 
     popup = context.new_page()
+    failures = []
+    popup.on('pageerror', lambda error: failures.append(str(error)))
     popup.goto(popup_url)
     mode = popup.locator('select#ugcChapters')
     expect(mode).to_have_value('suggest')
@@ -202,6 +283,9 @@ def check(context, native):
     assert 'fpClip:88' not in local and local['fpEpoch'] and 'v:bvanother:p1' in local['marks']
     print('PASS MV3 custom group, opt-in switch and isolated fingerprint deletion')
 
+    check_tabs(popup, page, worker, screenshots)
+    assert not failures, failures
+
     # 非播放页进入 SPA 播放路由，检查后台按清单补注入以及重复注入保护。
     page.goto(HOME)
     page.evaluate('url => history.pushState(null, "", url)', URL)
@@ -227,6 +311,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('extension', type=Path, nargs='?', default=ROOT)
     parser.add_argument('--native', action='store_true', help='另用 FFmpeg 生成无声视频测试原生跳转')
+    parser.add_argument('--screenshots', type=Path, help='保存离线弹窗和面板预览图')
     args = parser.parse_args()
     root = args.extension.resolve()
     if not (root / 'manifest.json').is_file():
@@ -239,7 +324,7 @@ def main():
                   '--host-resolver-rules=MAP * ~NOTFOUND'])
         try:
             ctx.set_default_timeout(12000)
-            check(ctx, args.native)
+            check(ctx, args.native, args.screenshots)
         finally:
             ctx.close()
 

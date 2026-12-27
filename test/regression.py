@@ -20,7 +20,8 @@ ROOT = Path(__file__).resolve().parents[1]
 ORIGIN = 'https://www.bilibili.com'
 VIDEO = '/video/BV1Qx411V7qS'
 MODULES = {f'{ORIGIN}/lib/{file.name}': file for file in (ROOT / 'lib').glob('*.js')}
-HTML = '<!doctype html><body><div class="bpx-player-video-wrap"><video></video></div></body>'
+HTML = ('<!doctype html><body><div class="bpx-player-container" data-screen="normal">'
+        '<div class="bpx-player-video-wrap"><video></video></div></div></body>')
 ED = {'clipType': 'CLIP_TYPE_ED', 'start': 1340, 'end': 1429}
 
 BOOTSTRAP = r"""async opts => {
@@ -39,10 +40,14 @@ BOOTSTRAP = r"""async opts => {
   function respond(cb, result) {
     return cb ? cb(result) : Promise.resolve(result);
   }
-  const listeners = [];
+  const listeners = [], storageListeners = [];
   const f = window.fixture = {
     v: video(document.querySelector('video')),
-    saved, seeks: [], requests: [], lookups: [], toasts: [], offline: opts.offline,
+    saved, seeks: [], requests: [], lookups: [], messages: [], toasts: [], offline: opts.offline,
+    settings: opts.settings || {}, syncWrites: [],
+    screen(mode) {
+      document.querySelector('.bpx-player-container').dataset.screen = mode;
+    },
     replaceVideo() {
       const next = video(document.createElement('video'));
       this.v.replaceWith(next);
@@ -86,6 +91,9 @@ BOOTSTRAP = r"""async opts => {
       id: 'offline-test',
       onMessage: {addListener(fn) {listeners.push(fn)}},
       sendMessage(m, cb) {
+        f.messages.push(m);
+        if (m.cmd === 'editMarks') return window.editMarks(m).then(cb);
+        if (m.cmd === 'prefetch') return respond(cb, {ok: true});
         if (m.cmd !== 'getSkip') throw Error(m.cmd);
         f.lookups.push(m);
         const reply = async () => cb(await window.lookup(m.media, {force: m.force, chapters: m.chapters}));
@@ -98,8 +106,20 @@ BOOTSTRAP = r"""async opts => {
         get(d, cb) {return respond(cb, structuredClone(saved))},
         set(d, cb) {Object.assign(saved, structuredClone(d)); return respond(cb)}
       },
-      sync: {get(d, cb) {return respond(cb, {...d, ...opts.settings})}},
-      onChanged: {addListener() {}}
+      sync: {
+        get(d, cb) {return respond(cb, structuredClone({...d, ...f.settings}))},
+        set(d, cb) {
+          const changes = {};
+          for (const [key, newValue] of Object.entries(d)) {
+            changes[key] = {oldValue: f.settings[key], newValue};
+          }
+          f.syncWrites.push(structuredClone(d));
+          Object.assign(f.settings, structuredClone(d));
+          for (const fn of storageListeners) fn(changes, 'sync');
+          return respond(cb);
+        }
+      },
+      onChanged: {addListener(fn) {storageListeners.push(fn)}}
     }
   });
   window.fetch = async input => {
@@ -117,6 +137,7 @@ BOOTSTRAP = r"""async opts => {
       payload = {code: 0, result: {clip_info_list: opts.clips || []}};
     } else if (url.pathname === '/x/player/pagelist') {
       payload = {code: 0, data: [{cid: 99, page: 1, duration: 1500, part: '示例'}]};
+      if (opts.multi) payload.data.push({cid: 100, page: 2, duration: 1500, part: '续集'});
     } else if (url.pathname === '/x/player/v2') {
       payload = {code: 0, data: {cid: 99, bvid: 'BV1Qx411V7qS', aid: 10, view_points: [
         {content: '片头', from: 10, to: 50}, {content: '正文', from: 50, to: 1430},
@@ -128,6 +149,7 @@ BOOTSTRAP = r"""async opts => {
     return {ok: true, text: async () => JSON.stringify(payload), json: async () => payload};
   };
   window.lookup = (await import('/lib/bili-api.js')).fetchSkip;
+  window.editMarks = (await import('/lib/mark-store.js')).editMarks;
 }"""
 
 
@@ -165,6 +187,7 @@ class Playback(unittest.TestCase):
         page.on('pageerror', lambda error: errors.append(str(error)))
         self.addCleanup(self.assertEqual, errors, [])
         self.js = page.evaluate
+        self.page = page
         self.advance = page.clock.run_for
         page.goto(ORIGIN + (path if path.startswith('/') else '/bangumi/play/' + path))
         page.clock.install(time='2026-01-01T12:00:00Z')
@@ -194,6 +217,261 @@ class Playback(unittest.TestCase):
 
     def assert_playback(self, current, seeks):
         self.assertEqual(self.js('[fixture.v.currentTime, fixture.seeks]'), [current, seeks])
+
+    def assert_panel(self, visible):
+        self.assertEqual(self.js("['card', 'pill'].filter(id => fixture.panel(id).offsetWidth)"),
+                         [visible] if visible else [])
+
+    def test_panel_web_fullscreen_transitions_and_persistence(self):
+        self.open()
+        self.assert_panel('card')
+        self.js("fixture.screen('web')")
+        self.assert_panel('pill')
+        self.page.keyboard.press('Alt+p')
+        self.assert_panel('card')
+        self.at(20)
+        self.assertIn('20', self.js("fixture.panel('status').textContent"))
+        self.js("fixture.panel('collapse').click()")
+        self.assert_panel('pill')
+        self.js("fixture.screen('normal')")
+        self.advance(80)
+        self.assert_panel('pill')
+        self.js("fixture.screen('web')")
+        self.advance(80)
+        self.assert_panel('pill')
+        self.js("fixture.screen('wide')")
+        self.advance(150)
+        self.assert_panel('card')
+        self.assertEqual(self.js("fixture.syncWrites"), [])
+        self.page.keyboard.press('Alt+p')
+        self.assert_panel('pill')
+        self.assertEqual(self.js("fixture.syncWrites"), [{'panelCollapsed': True}])
+
+    def test_panel_native_fullscreen_restores_collapsed_preference(self):
+        self.open(settings={'panelCollapsed': True})
+        self.js("""() => {
+          Object.defineProperty(document, 'fullscreenElement', {configurable: true,
+            value: document.querySelector('.bpx-player-container')});
+          document.dispatchEvent(new Event('fullscreenchange'));
+        }""")
+        self.assertTrue(self.js("document.fullscreenElement.contains(document.getElementById('bili-oped-host'))"))
+        self.js("fixture.panel('pill').click()")
+        self.assert_panel('card')
+        self.js("delete document.fullscreenElement; document.dispatchEvent(new Event('fullscreenchange'))")
+        self.advance(150)
+        self.assert_panel('pill')
+        self.assertEqual(self.js("fixture.syncWrites"), [])
+        self.assertTrue(self.js("document.getElementById('bili-oped-host').parentNode === document.body"))
+
+    def test_panel_mini_hides_without_losing_undo_or_flashing_on_rebuild(self):
+        self.open()
+        self.at(133)
+        self.js("fixture.screen('mini')")
+        self.assert_panel(None)
+        self.assertTrue(self.js("fixture.panel('undo').offsetWidth > 0"))
+        self.js("""() => {
+          fixture.container = document.querySelector('.bpx-player-container');
+          fixture.container.remove();
+        }""")
+        self.advance(60)
+        self.assert_panel(None)
+        self.js("""() => {
+          const next = fixture.container.cloneNode(false);
+          next.append(...fixture.container.children);
+          document.body.append(next);
+        }""")
+        self.advance(150)
+        self.assert_panel(None)
+        self.js("fixture.screen('normal')")
+        self.advance(150)
+        self.assert_panel('card')
+        self.js("fixture.panel('undo').click()")
+        self.assert_playback(133, [231, 133])
+
+    def test_panel_preferences_apply_immediately(self):
+        self.open(settings={'autoCollapseFullscreen': False, 'hideInMini': False, 'panelOpacity': .55})
+        self.advance(300)
+        self.assertEqual(self.js("getComputedStyle(fixture.panel('card')).opacity"), '0.55')
+        self.js("fixture.screen('mini')")
+        self.assert_panel('card')
+        self.js("fixture.screen('web')")
+        self.assert_panel('card')
+        self.js("chrome.storage.sync.set({autoCollapseFullscreen: true, panelOpacity: .7})")
+        self.assert_panel('pill')
+        self.assertEqual(self.js("getComputedStyle(fixture.panel('pill')).opacity"), '0.7')
+        self.js("chrome.storage.sync.set({showPanel: false})")
+        self.js("fixture.screen('normal')")
+        self.advance(150)
+        self.assert_panel(None)
+
+    def test_compact_panel_expands_during_mark_without_changing_preference(self):
+        self.open()
+        self.assertTrue(self.js("fixture.panel('details').hidden"))
+        self.js("fixture.panel('details-toggle').click()")
+        self.assertFalse(self.js("fixture.panel('details').hidden"))
+        self.js("fixture.panel('details-toggle').click(); fixture.panel('collapse').click()")
+        self.assert_panel('pill')
+        self.at(15)
+        self.page.keyboard.press('Alt+1')
+        self.assert_panel('card')
+        self.assertFalse(self.js("fixture.panel('details').hidden"))
+        self.at(38)
+        self.page.keyboard.press('Alt+2')
+        self.assert_panel('pill')
+        self.assertTrue(self.js("fixture.settings.panelCollapsed"))
+        self.assertEqual(self.js("fixture.saved.marks['ep:101'].op.to"), 38)
+
+    def test_panel_drag_resize_clamp_and_reset(self):
+        self.open()
+        mouse = self.page.mouse
+        def drag(handle, x, y):
+            start = self.page.locator('#bili-oped-host #' + handle).bounding_box()
+            mouse.move(start['x'] + 10, start['y'] + 10)
+            mouse.down()
+            mouse.move(x, y, steps=4)
+            mouse.up()
+
+        drag('head', 300, 180)
+        self.assertEqual(self.js("fixture.syncWrites.length"), 1)
+        pos = self.js("fixture.settings.panelPos")
+        self.assertTrue(0 < pos['x'] < 1 and 0 < pos['y'] < 1)
+        self.page.set_viewport_size({'width': 680, 'height': 460})
+        self.advance(100)
+        card = self.page.locator('#bili-oped-host #card').bounding_box()
+        self.assertAlmostEqual(card['x'], pos['x'] * (680 - card['width']), delta=1)
+        self.assertAlmostEqual(card['y'], pos['y'] * (460 - card['height']), delta=1)
+        self.js("fixture.panel('collapse').click()")
+        drag('pill', 679, 459)
+        self.assert_panel('pill')
+        self.assertEqual(self.js("fixture.settings.panelPos"), {'x': 1, 'y': 1})
+        self.js("fixture.panel('pill').click()")
+        card = self.page.locator('#bili-oped-host #card').bounding_box()
+        self.assertAlmostEqual(card['x'] + card['width'], 680, delta=1)
+        self.assertAlmostEqual(card['y'] + card['height'], 460, delta=1)
+        self.js("fixture.panel('reset-position').click()")
+        self.assertIsNone(self.js("fixture.settings.panelPos"))
+        card = self.page.locator('#bili-oped-host #card').bounding_box()
+        self.assertAlmostEqual(card['x'] + card['width'], 680 - 16, delta=1)
+        self.assertAlmostEqual(card['y'] + card['height'], 460 - 96, delta=1)
+
+    def test_recommendation_preview_is_ignored(self):
+        self.open()
+        self.js("fixture.v.parentNode.classList.add('bili-video-card')")
+        self.at(135)
+        self.assert_playback(135, [])
+        self.js("""() => {
+          const preview = fixture.v.parentNode;
+          const main = preview.cloneNode();
+          main.classList.remove('bili-video-card');
+          main.append(fixture.v);
+          preview.append(document.createElement('video'));
+          document.body.append(main);
+        }""")
+        self.advance(800)
+        self.assert_playback(231, [231])
+
+    def test_stale_popup_cannot_clear_new_episode(self):
+        self.open(marks={'ep:101': {'op': {'from': 4, 'to': 30}}})
+        result = self.js("fixture.msg('clearMarks', {expectedKey:'ep:102'})")
+        self.assertFalse(result['ok'])
+        self.assertTrue(self.state()['hasMark'])
+
+    def test_stale_panel_click_during_pushstate_preserves_other_episode(self):
+        marks = {key: {'op': {'from': 12, 'to': 28}} for key in ['ep:101', 'ep:102']}
+        self.open(marks=marks)
+        self.js("history.pushState(null, '', 'ep102'); fixture.panel('del-op').click()")
+        self.assertEqual(self.js('fixture.saved.marks'), marks)
+
+    def test_shared_scope_must_be_confirmed_after_loading(self):
+        marks = {key: {'op': {'from': 12, 'to': 28}} for key in ['ep:101', 'series:7']}
+        self.open(hold=True, marks=marks)
+        scope = self.state()['editScope']
+        self.js('fixture.resume()')
+        self.advance(400)
+        result = self.js("scope => fixture.msg('clearMarks', {expectedKey:'ep:101',expectedScope:scope})", scope)
+        self.assertFalse(result['ok'])
+        self.js("fixture.panel('clear').click()")
+        self.assertIn('确认清除本季', self.js("fixture.panel('clear').textContent"))
+        self.assertEqual(self.js('fixture.saved.marks'), marks)
+        self.advance(5500)
+        self.js("fixture.panel('clear').click()")
+        self.assertEqual(self.js('fixture.saved.marks'), marks)
+        self.js("fixture.panel('clear').click()")
+        self.assertEqual(self.js('fixture.saved.marks'), {})
+
+    def prefetched(self):
+        return self.js("fixture.messages.filter(m => m.cmd === 'prefetch')")
+
+    def test_next_preview_near_end_only_and_stops_at_last_episode(self):
+        self.open("ss7?ep_id=101&next_ep_id=102", settings={'autoSkip': False})
+        self.assertEqual(self.state()['media']['key'], 'ep:101')
+        self.at(1390)
+        self.assertEqual(self.prefetched(), [])
+        self.at(1420)
+        self.at(1450)
+        self.assertEqual(self.prefetched(), [{'cmd': 'prefetch', 'chapters': False,
+            'media': {'kind': 'bangumi', 'type': 'ep', 'id': '102', 'page': 1}}])
+        self.assertEqual(self.state()['media']['key'], 'ep:101')
+        self.assert_playback(1450, [])
+        self.js("history.pushState(null, '', '?epId=102')")
+        self.advance(500)
+        self.assertEqual(self.state()['media']['key'], 'ep:102')
+        self.at(0)
+        self.at(1480)
+        self.assertEqual(len(self.prefetched()), 1)
+
+    def test_prefetch_precedes_automatic_next_on_long_credits(self):
+        self.open(settings={'edAction': 'next'})
+        self.at(1320)
+        self.assertEqual(self.prefetched(), [])
+        self.at(1326)
+        self.assertEqual(len(self.prefetched()), 1)
+        self.assert_playback(1326, [])
+
+    def test_next_preview_respects_late_hint_and_switch(self):
+        self.open(settings={'prefetchNext': False})
+        self.at(1450)
+        self.assertEqual(self.prefetched(), [])
+        self.js("history.replaceState(null, '', '?next_ep_id=103')")
+        self.js("chrome.storage.sync.set({prefetchNext: true})")
+        self.advance(500)
+        self.assertEqual(self.prefetched(), [])
+        self.js("history.replaceState(null, '', '?nextEpId=102')")
+        self.advance(500)
+        self.assertEqual(len(self.prefetched()), 1)
+
+    def test_next_preview_waits_for_valid_playback(self):
+        self.open()
+        self.js("fixture.v.paused = true")
+        self.at(1470)
+        self.js("fixture.v.paused = false; fixture.v.duration = 1480")
+        self.advance(500)
+        self.js("fixture.msg('toggleDisabled'); fixture.v.duration = 1500")
+        self.advance(500)
+        self.assertEqual(self.prefetched(), [])
+        self.js("fixture.msg('toggleDisabled')")
+        self.advance(500)
+        self.assertEqual(len(self.prefetched()), 1)
+
+    def test_verified_multipage_rules_merge_and_prefetch(self):
+        self.open(VIDEO, multi=True, settings={'ugcChapters': 'off', 'autoSkip': False},
+                  marks={'ugc:BV1Qx411V7qS': {'ed': {'from': 1460, 'to': 1490}}})
+        self.assertEqual(self.state()['seriesLabel'], '本投稿')
+        self.js("fixture.markOp()")
+        self.js("fixture.msg('applyToSeries')")
+        self.assertEqual(sorted(self.js("fixture.saved.marks['ugc:BV1Qx411V7qS']")), ['ed', 'op'])
+        self.at(1470)
+        self.assertEqual(self.prefetched(), [{'cmd': 'prefetch', 'chapters': False,
+            'media': {'kind': 'video', 'id': 'BV1Qx411V7qS', 'page': 2}}])
+        self.js("history.pushState(null, '', '?p=2')")
+        self.at(0)
+        self.assertTrue(self.state()['hasSeries'])
+        self.assertFalse(self.state()['hasMark'])
+        self.assertCountEqual(self.ranges(), [('op', 11, 35), ('ed', 1460, 1490)])
+        self.js("fixture.msg('clearMarks')")
+        self.assertEqual(self.ranges(), [])
+        self.assertEqual(list(self.js("fixture.saved.marks")), ['v:bv1qx411v7qs:p1'])
+        self.assertNotIn('/x/player/v2', self.js('fixture.requests'))
 
     def test_default_chapters_suggest_only(self):
         self.open(VIDEO)
@@ -425,7 +703,8 @@ class Playback(unittest.TestCase):
 
     def test_season_rule_requires_explicit_action(self):
         self.open('ss7?p=1')
-        self.js("fixture.markOp(); fixture.panel('series').click()")
+        self.js("fixture.markOp()")
+        self.js("fixture.panel('series').click()")
         self.assertCountEqual(self.js('Object.keys(fixture.saved.marks)'), ['ep:101', 'series:7'])
         self.js("history.pushState({}, '', '?p=2')")
         self.advance(1200)

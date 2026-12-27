@@ -5,12 +5,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { findBrowser } from './lib/browser.mjs';
+import { findBrowser, debugPort, locateExtension } from './lib/browser.mjs';
 
 const EDGE = findBrowser();
 const EXT_DIR = process.env.BILI_OPED_EXT_DIR || fileURLToPath(new URL('..', import.meta.url));
-const PROFILE = path.join(os.tmpdir(), 'bili-oped-settings-profile');
-const PORT = 9338;
+const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-oped-settings-profile-'));
+let PORT;
 const PAGE_URL = process.argv[2] || 'https://www.bilibili.com/bangumi/play/ep113829';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -88,14 +88,13 @@ const VIDEO_TIME = `(() => {
   return v ? Math.round(v.currentTime * 10) / 10 : -1;
 })()`;
 
-rmrf(PROFILE);
 const child = spawn(
   EDGE,
   [
     `--user-data-dir=${PROFILE}`,
     `--load-extension=${EXT_DIR}`,
     `--disable-extensions-except=${EXT_DIR}`,
-    `--remote-debugging-port=${PORT}`,
+    `--remote-debugging-port=0`,
     '--no-first-run',
     '--no-default-browser-check',
     '--mute-audio',
@@ -109,6 +108,7 @@ async function shutdown() {
   if (closed) return;
   closed = true;
   try {
+    if (!PORT) throw new Error('调试端口尚未建立');
     const version = await fetch(`http://127.0.0.1:${PORT}/json/version`).then((r) => r.json());
     const browser = await connect(version.webSocketDebuggerUrl);
     await browser.send('Browser.close');
@@ -122,6 +122,7 @@ async function shutdown() {
 }
 
 try {
+  PORT = await debugPort(PROFILE, child);
   const version = await waitFor(async () => {
     try {
       const res = await fetch(`http://127.0.0.1:${PORT}/json/version`);
@@ -159,7 +160,7 @@ try {
   }, 25000, 500);
 
   const list = await fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json());
-  const ext = list.find((t) => /^chrome-extension:\/\/[a-z]+\/background\.js$/i.test(String(t.url || '')));
+  const ext = await locateExtension(list, EXT_DIR, connect, evaluate);
   const extId = ext ? new URL(ext.url).host : '';
   const popup = await fetch(`http://127.0.0.1:${PORT}/json/new?chrome-extension://${extId}/popup/popup.html`, {
     method: 'PUT',

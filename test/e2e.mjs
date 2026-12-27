@@ -6,13 +6,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { findBrowser } from './lib/browser.mjs';
+import { findBrowser, debugPort, locateExtension } from './lib/browser.mjs';
 
 const EDGE = findBrowser();
 // 默认测工程目录；设 BILI_OPED_EXT_DIR 可以测解压后的 zip 包
 const EXT_DIR = process.env.BILI_OPED_EXT_DIR || fileURLToPath(new URL('..', import.meta.url));
-const PROFILE = path.join(os.tmpdir(), 'bili-oped-e2e-profile');
-const PORT = 9333;
+const PROFILE = fs.mkdtempSync(path.join(os.tmpdir(), 'bili-oped-e2e-profile-'));
+let PORT;
 const TARGET_URL = process.argv[2] || 'https://www.bilibili.com/bangumi/play/ep113829';
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -113,7 +113,6 @@ async function evaluate(client, expression) {
 /* ------------------------------ 启动浏览器 ------------------------------ */
 console.log('== 启动独立 Edge 实例 ==');
 console.log('扩展目录：', EXT_DIR);
-rmrf(PROFILE);
 
 const child = spawn(
   EDGE,
@@ -121,7 +120,7 @@ const child = spawn(
     `--user-data-dir=${PROFILE}`,
     `--load-extension=${EXT_DIR}`,
     `--disable-extensions-except=${EXT_DIR}`,
-    `--remote-debugging-port=${PORT}`,
+    `--remote-debugging-port=0`,
     '--no-first-run',
     '--no-default-browser-check',
     '--disable-sync',
@@ -138,6 +137,7 @@ async function shutdown() {
   if (closed) return;
   closed = true;
   try {
+    if (!PORT) throw new Error('调试端口尚未建立');
     const version = await fetch(`http://127.0.0.1:${PORT}/json/version`).then((r) => r.json());
     const browser = await connect(version.webSocketDebuggerUrl);
     await browser.send('Browser.close');
@@ -160,6 +160,7 @@ process.on('SIGINT', async () => {
 });
 
 try {
+  PORT = await debugPort(PROFILE, child);
   const version = await waitFor(
     async () => {
       const res = await fetch(`http://127.0.0.1:${PORT}/json/version`);
@@ -347,8 +348,7 @@ try {
 
   console.log('\n== 弹窗页面渲染 ==');
   const list2 = await fetch(`http://127.0.0.1:${PORT}/json/list`).then((r) => r.json());
-  const ext =
-    list2.find((t) => /^chrome-extension:\/\/[a-z]+\/background\.js$/i.test(String(t.url || ''))) || null;
+  const ext = await locateExtension(list2, EXT_DIR, connect, evaluate);
   const extId = ext ? new URL(ext.url).host : '';
   check('拿到扩展 ID（本扩展的 service worker）', !!extId, extId);
 
@@ -365,8 +365,8 @@ try {
         const q = (id) => document.getElementById(id);
         return {
           title: document.title,
-          cards: document.querySelectorAll('.card').length,
-          checkboxes: document.querySelectorAll('.cb').length,
+          tabs: document.querySelectorAll('[role=tab]').length,
+          hasData: !!q('btn-import') && !!q('btn-export'),
           enabled: q('enabled') ? q('enabled').checked : null,
           markCount: q('mark-count') ? q('mark-count').textContent : null,
           media: q('state-media') ? q('state-media').textContent : null,
@@ -377,10 +377,10 @@ try {
     );
     console.log('  ', JSON.stringify(popup));
     check('弹窗加载 lib/parse.js', popup.parseLoaded === true);
-    check('弹窗渲染 5 张卡片', popup.cards === 5, String(popup.cards));
-    check('弹窗渲染 5 个开关', popup.checkboxes === 5, String(popup.checkboxes));
+    check('弹窗渲染三个页签', popup.tabs === 3, String(popup.tabs));
+    check('支持导入和导出', popup.hasData);
     check('弹窗读到了已保存的标记', /条$/.test(popup.markCount || ''), popup.markCount);
-    check('弹窗样式生效（宽度 328px）', popup.styleLoaded === '328px', String(popup.styleLoaded));
+    check('弹窗使用紧凑宽度', parseFloat(popup.styleLoaded) <= 480, String(popup.styleLoaded));
     check('非视频标签页给出提示', /B 站/.test(popup.media || ''), popup.media);
     popupClient.close();
   }

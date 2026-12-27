@@ -22,7 +22,7 @@
   let segments = [], loading = false, duration = 0;
   let panel, collapsed = false, pending = null;
   let boundVideo = null, source = '', previous = null, lastPosition = 0;
-  let nextRequest = null;
+  let nextRequest = null, prefetched = false;
   let href = '', sequence = 0, nonce = 0;
 
   function alive() {
@@ -52,10 +52,20 @@
     }
   }
 
+  // 推荐列表的悬停预览可能比正片更早挂载，不能把它用作跳转或学习目标。
+  const preview = '#reco_list,.bili-video-card,.bili-video-card__wrap,[class*="recommend-list"],#bili-oped-host';
+  const primary = '.bpx-player-video-wrap,#bilibili-player-video-wrap,.bilibili-player-video-wrap';
+  const container = '#bilibili-player,.bpx-player-container,.bpx-player-primary-area,#player_module';
   function getVideo() {
-    return document.querySelector('.bpx-player-video-wrap video, #bilibili-player-video-wrap video') ||
-      document.querySelector('#bilibili-player video, .bpx-player-container video') ||
-      document.querySelector('video');
+    let player = null, standalone = null, count = 0;
+    for (const video of document.getElementsByTagName('video')) {
+      if (video.closest(preview)) continue;
+      if (video.closest(primary)) return video;
+      if (video.closest(container)) player ??= video;
+      standalone = video;
+      count++;
+    }
+    return player || (count === 1 ? standalone : null);
   }
 
   function send(action, target) {
@@ -89,6 +99,7 @@
   }
 
   function legacyKey() {
+    if (!seriesKey.startsWith('series:')) return '';
     const key = seriesKey.replace(/^series:/, 'ss:');
     return key && marks[key] && !marks[media.key] && !marks[seriesKey] ? key : '';
   }
@@ -135,6 +146,14 @@
     }, 100);
   }
 
+  function seriesLabel() {
+    return seriesKey.startsWith('ugc:') ? '本投稿' : '本季';
+  }
+
+  function editScope() {
+    return JSON.stringify([media?.key, seriesKey, marks[media?.key], marks[seriesKey]]);
+  }
+
   function snapshot() {
     const video = getVideo();
     let hint = info.hint || '';
@@ -148,6 +167,7 @@
       fpStatus, fpAlias: media?.kind === 'video' ? fpAliases[media.id] || '' : '',
       segments, officialCount: info.segments?.length || 0,
       loading, error: info.error || '', hint: waiting || hint, waiting, seriesKey, disabled: disabled(),
+      editScope: editScope(), seriesLabel: seriesLabel(), hasSeries: !!(seriesKey && marks[seriesKey]),
       duration, time: video?.currentTime || 0,
       hasMark: !!(media?.key && marks[media.key]), legacy: !!legacyKey(),
     };
@@ -185,15 +205,16 @@
     stopLearning();
     const ticket = ++sequence;
     loading = !!route;
+    prefetched = false;
     info = {};
     seriesKey = '';
     media = R.resolveMedia(route, info);
     refresh();
     if (!route) return;
 
-    const { kind, id, page, type } = route;
+    const { kind, id, page, type, epId, nextEpId } = route;
     const response = await lookup({
-      cmd: 'getSkip', media: { kind, id, page, type }, force,
+      cmd: 'getSkip', media: { kind, id, page, type, epId, nextEpId }, force,
       chapters: kind === 'video' && ['suggest', 'auto'].includes(settings.ugcChapters),
     });
     if (!alive() || ticket !== sequence || R.routeKey(route) !== R.routeKey(parseMedia(location.href))) return;
@@ -201,8 +222,33 @@
     info = R.matchesRoute(route, response) ? response : { ok: false, error: '返回的剧集与当前页不匹配' };
     media = R.resolveMedia(route, info);
     if (kind === 'bangumi' && R.seasonId(info)) seriesKey = 'series:' + R.seasonId(info);
+    if (kind === 'video' && info.ok && /^ugc:(?:[1-9]\d*|BV[0-9A-Za-z]+)$/.test(info.seriesKey)) {
+      seriesKey = info.seriesKey;
+    }
     duration = videoDuration(getVideo()) || info.duration || 0;
     refresh();
+  }
+
+  // 只预热已核实的相邻条目。使用后台同一份缓存，结果不回写当前页，也不继续预取。
+  function prefetchNext(video, total) {
+    if (prefetched || !settings.prefetchNext || !settings.enabled || disabled() || pending ||
+        !info.ok || !info.nextMedia || video.paused || video.seeking || video.ended || video.readyState < 2 ||
+        total < 60 || !Number.isFinite(video.currentTime)) return;
+    // 较长的 ED 可能在常规预取窗口前就触发切集。提前到自动动作前 15 秒，但不越过正片中点。
+    let start = total - Math.min(90, total * 0.15);
+    if (settings.autoSkip && settings.autoSkipEd && settings.edAction !== 'pause') {
+      const ed = segments.find(s => s.type === 'ed' && !['suggestion', 'audioHint', 'visualHint'].includes(s.src));
+      if (ed && total - ed.from <= 300) start = Math.min(start, Math.max(total / 2, ed.from - 15));
+    }
+    if (video.currentTime < start) return;
+    const current = parseMedia(location.href);
+    if (R.routeKey(current) !== R.routeKey(route) ||
+        (current.nextEpId !== undefined && current.nextEpId !== info.nextMedia.id)) return;
+    prefetched = true;
+    void lookup({
+      cmd: 'prefetch', media: info.nextMedia,
+      chapters: info.nextMedia.kind === 'video' && ['suggest', 'auto'].includes(settings.ugcChapters),
+    });
   }
 
   function verifyNavigation(video, mismatch) {
@@ -270,6 +316,7 @@
     }
     const mismatch = durationMismatch(video);
     verifyNavigation(video, mismatch);
+    if (!previous && !mismatch) prefetchNext(video, total);
     syncLearning(video, mismatch);
     const waitForOfficial = loading && route?.kind === 'bangumi' && !settings.preferManual;
     const suspend = pending || previous || mismatch || disabled() || (waitForOfficial && !engine.active);
@@ -283,6 +330,7 @@
       for (const [key, change] of Object.entries(changes)) {
         if (Object.hasOwn(SETTINGS_DEFAULTS, key)) settings[key] = change.newValue ?? SETTINGS_DEFAULTS[key];
       }
+      if (changes.panelCollapsed) collapsed = !!settings.panelCollapsed;
       if (settings.ugcFingerprint === 'off' || !settings.enabled) stopLearning();
       if (route?.kind === 'video' && (oldMode === 'off') !== (settings.ugcChapters === 'off')) {
         engine.cancel();
@@ -300,23 +348,46 @@
     tick();
   }
 
-  function save(key, value, message) {
+  // 只提交用户正在编辑的记录。后台按顺序合并；并发更新同一项时由后台拒绝过期操作。
+  async function saveMarks(updates, message) {
     const ticket = sequence;
-    chrome.storage.local.set({ [key]: value }, () => {
+    const before = marks;
+    const changes = Object.entries(updates).map(([key, after]) => ({ key, before: marks[key] ?? null, after }));
+    const result = await lookup({ cmd: 'editMarks', action: 'patch', changes });
+    if (alive()) {
+      if (result.ok && marks === before) {
+        marks = result.marks;
+        refresh();
+      }
+      if (ticket === sequence) {
+        if (result.ok) notify(typeof message === 'function' ? message() : message);
+        else notify(result.error || '标记保存失败，请重试');
+      }
+    }
+    return { ok: result.ok, error: result.error };
+  }
+
+  function saveDisabled(value, message) {
+    const ticket = sequence;
+    chrome.storage.local.set({ disabled: value }, () => {
       if (!alive()) return;
       if (chrome.runtime.lastError) {
         notify('保存失败，请检查扩展存储空间');
         return;
       }
-      if (key === 'marks') marks = value;
-      else disabledMap = value;
+      disabledMap = value;
       refresh();
-      if (ticket === sequence) notify(typeof message === 'function' ? message() : message);
+      if (ticket === sequence) notify(message);
     });
   }
 
   function canEdit() {
+    const displayed = media?.key;
     watchUrl();
+    if (previous || displayed !== media?.key) {
+      notify('视频正在切换，请确认当前视频后重试');
+      return false;
+    }
     if (media?.key) return true;
     notify(loading ? '正在定位当前剧集，请稍后重试' : '未定位到当前视频，无法保存标记');
     return false;
@@ -324,7 +395,6 @@
 
   function mark(type, edge) {
     if (!canEdit()) return;
-    if (previous) return notify('正在切换视频，请稍后再标记');
     const video = getVideo();
     if (!video || !Number.isFinite(video.currentTime)) return notify('未找到播放器');
     const time = Math.round(video.currentTime * 10) / 10;
@@ -342,45 +412,47 @@
     if (time <= from + 1) return notify('终点必须比起点晚 1 秒以上');
     const entry = { ...marks[media.key], [type]: { from, to: time, at: Date.now() } };
     pending = null;
-    save('marks', { ...marks, [media.key]: entry }, '已保存' + TYPE_LABEL[type] + ' ' + formatTime(from) + ' – ' + formatTime(time));
+    saveMarks({ [media.key]: entry }, '已保存' + TYPE_LABEL[type] + ' ' + formatTime(from) + ' – ' + formatTime(time));
   }
 
   function clearMarks(type) {
     if (!canEdit()) return;
     const key = media.key;
-    const next = { ...marks };
-    const hasSeries = !type && seriesKey && next[seriesKey];
+    const updates = {};
+    const hasSeries = !type && seriesKey && marks[seriesKey];
     if (!type || pending?.type === type) pending = null;
-    if (!next[key] && !hasSeries) {
+    if (!marks[key] && !hasSeries) {
       render();
       return notify('本视频没有手动标记');
     }
     const what = type ? TYPE_LABEL[type] + ' 标记' : hasSeries
-      ? (next[key] ? '手动标记和本季规则' : '本季规则') : '手动标记';
+      ? (marks[key] ? '手动标记和' : '') + seriesLabel() + '规则' : '手动标记';
     if (type) {
-      const entry = { ...next[key] };
+      const entry = { ...marks[key] };
       delete entry[type];
-      if (entry.op || entry.ed) next[key] = entry;
-      else delete next[key];
+      updates[key] = entry.op || entry.ed ? entry : null;
     } else {
-      delete next[key];
-      if (hasSeries) delete next[seriesKey];
+      if (marks[key]) updates[key] = null;
+      if (hasSeries) updates[seriesKey] = null;
     }
     engine.cancel();
-    save('marks', next, () => {
+    return saveMarks(updates, () => {
       const seg = type ? segments.find((s) => s.type === type) : segments[0];
-      return '已清除' + what + (seg ? '，改用' + SOURCE_LABEL[seg.src] + '数据' : '');
+      const sourceName = seg?.src === 'series' ? seriesLabel() + '规则' : SOURCE_LABEL[seg?.src];
+      return '已清除' + what + (seg ? '，改用' + sourceName + '数据' : '');
     });
   }
 
   function applyToSeries() {
     if (!canEdit() || !seriesKey || !marks[media.key]) return;
-    save('marks', { ...marks, [seriesKey]: { ...marks[media.key] } }, '已套用到本季全部剧集');
+    const merged = { ...marks[seriesKey], ...marks[media.key] };
+    return saveMarks({ [seriesKey]: merged }, seriesKey.startsWith('ugc:')
+      ? '已套用到本投稿所有分 P' : '已套用到本季全部剧集');
   }
 
   function restore() {
     if (!canEdit() || !legacyKey()) return;
-    save('marks', { ...marks, [media.key]: { ...marks[legacyKey()] } }, '旧标记已复制到本集');
+    saveMarks({ [media.key]: { ...marks[legacyKey()] } }, '旧标记已复制到本集');
   }
 
   function toggleDisabled() {
@@ -390,7 +462,7 @@
     const next = { ...disabledMap };
     if (off) next[media.key] = true;
     else delete next[media.key];
-    save('disabled', next, off ? '本视频已禁用 OP/ED 跳过' : '已恢复本视频的 OP/ED 跳过');
+    saveDisabled(next, off ? '本视频已禁用 OP/ED 跳过' : '已恢复本视频的 OP/ED 跳过');
   }
 
   function manualSkip(type) {
@@ -404,8 +476,17 @@
     if (!engine.start(getVideo(), seg)) notify('播放器未就绪，请稍后重试');
   }
 
+  function saveAppearance(change) {
+    Object.assign(settings, change);
+    chrome.storage.sync.set(change, () => {
+      if (alive() && chrome.runtime.lastError) notify('未能保存浮窗偏好，请稍后再试');
+    });
+  }
+
   function togglePanel() {
+    if (panel?.toggleTemporary()) return;
     collapsed = !collapsed;
+    saveAppearance({ panelCollapsed: collapsed });
     render();
   }
 
@@ -426,10 +507,27 @@
   function onMessage(msg, sender, respond) {
     if (!alive() || !panel) return;
     watchUrl();
+    if (msg?.expectedKey && msg.expectedKey !== media?.key) {
+      respond({ ok: false, error: '视频已切换，请重新确认操作' });
+      return;
+    }
+    if (msg?.expectedScope && msg.expectedScope !== editScope()) {
+      respond({ ok: false, error: '标记或套用范围有变化，请重新确认' });
+      return;
+    }
     switch (msg?.cmd) {
       case 'getState': respond({ ok: true, state: snapshot() }); return;
       case 'skip': manualSkip(msg.type === 'ed' ? 'ed' : 'op'); break;
-      case 'clearMarks': clearMarks(); break;
+      case 'clearMarks':
+      case 'applyToSeries': {
+        const result = msg.cmd === 'clearMarks' ? clearMarks() : applyToSeries();
+        if (!result) {
+          respond({ ok: false, error: '当前没有可操作的标记，请确认视频及标记状态' });
+          return;
+        }
+        result.then(respond);
+        return true;
+      }
       case 'toggleDisabled': toggleDisabled(); break;
       case 'rescan':
         pending = null;
@@ -455,6 +553,7 @@
     collapsed = !!settings.panelCollapsed;
     panel = new globalThis.BiliOpedPanel({
       toggle: toggleDisabled, collapse: togglePanel, pill: togglePanel,
+      savePosition: (panelPos) => saveAppearance({ panelPos }),
       undo: () => {
         watchUrl();
         if (settings.showToast && !pending && !previous && !durationMismatch(getVideo())) engine.undo(getVideo());
@@ -504,7 +603,7 @@
     }
     tick();
     timers.push(setInterval(tick, 250), setInterval(() => {
-      if (settings.showPanel && !collapsed) panel.live(snapshot(), settings, pendingLabel());
+      if (settings.showPanel) panel.live(snapshot(), settings, pendingLabel());
     }, 500), setInterval(() => panel.relocate(), 1500));
   }
 

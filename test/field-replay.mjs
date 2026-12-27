@@ -160,4 +160,5 @@ async function evaluate(file, mode) {
 const reports = [];
 if (previous) reports.push(await evaluate(previous, 'auto'));
 for (const mode of ['auto', 'cautious']) reports.push(await evaluate('lib/fingerprint.js', mode));
-writeFileSync(join(directory, 'results-152.json'), JSON.stringify(reports, null, 2) + '\n');
+const version = JSON.parse(readFileSync(new URL('../manifest.json', import.meta.url), 'utf8')).version;
+writeFileSync(join(directory, 'results-' + version.replaceAll('.', '') + '.json'), JSON.stringify(reports, null, 2) + '\n');
