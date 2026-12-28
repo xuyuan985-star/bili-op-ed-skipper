@@ -1,0 +1,8 @@
+{
+  "extensionName": {
+    "message": "B站 OP/ED 跳过助手"
+  },
+  "extensionDescription": {
+    "message": "自动或手动跳过哔哩哔哩视频的片头(OP)与片尾(ED)：番剧/影视读取官方分段数据，普通视频支持同投稿分 P 片尾比对、章节、跨集音画识别及手动标记。"
+  }
+}

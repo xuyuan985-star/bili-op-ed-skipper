@@ -18,6 +18,7 @@
   let settings = { ...SETTINGS_DEFAULTS };
   let marks = {}, disabledMap = {}, fpAliases = {};
   let learning = null, learningTimer = 0;
+  let ending = null, forceEnding = false;
   let route = null, media = null, info = {}, seriesKey = '';
   let segments = [], loading = false, duration = 0;
   let panel, collapsed = false, pending = null;
@@ -148,6 +149,47 @@
     }, 100);
   }
 
+  // 不依赖已播放的历史；同投稿片尾比对只由当前播放器启动，预取下一集时不发图集请求。
+  function syncEnding(video, total, mismatch) {
+    const active = route?.kind === 'video' && info.ok && info.endingPeers?.length && !loading &&
+      settings.enabled && settings.autoSkip && settings.autoSkipEd && ['auto', 'suggest'].includes(settings.ugcEnding) &&
+      !disabled() && !previous && !mismatch && video?.currentSrc && !video.srcObject && !video.mediaKeys &&
+      total >= 60 && Math.abs(total - info.duration) <= 1.5 &&
+      !marks[media?.key]?.ed && !marks[seriesKey]?.ed && !Number(settings.fixedEdSec) &&
+      !info.chapters?.length;
+    if (ending && (!active || ending.video !== video || ending.source !== video.currentSrc ||
+        Math.abs(ending.duration - total) > 0.25)) {
+      ending = null;
+      refresh();
+    }
+    // 图集服务器暂时断线时，只在本集仍播放且开关有效的情况下补查一次。切 P 后不留定时任务。
+    const retry = ending?.retryAt && Date.now() >= ending.retryAt;
+    if (!active || (ending && !retry) || pending || video.seeking || video.paused || video.ended || video.readyState < 2) return;
+    const state = ending = { video, source: video.currentSrc, duration: total, hint: '正在对比同一投稿的片尾…' };
+    const ticket = sequence;
+    const key = R.routeKey(route);
+    render();
+    lookup({
+      cmd: 'getEnding', force: forceEnding,
+      media: { id: media.id, page: media.page, cid: info.cid, duration: info.duration, peers: info.endingPeers },
+    }).then(response => {
+      if (!alive() || state !== ending || ticket !== sequence || R.routeKey(parseMedia(location.href)) !== key ||
+          video !== getVideo() || video.currentSrc !== state.source || Math.abs(videoDuration(video) - total) > 0.25) return;
+      const seg = response?.segment;
+      if (response?.ok && seg?.type === 'ed' && seg.to === info.duration && seg.from < total && seg.votes >= 1) {
+        state.segment = { ...seg, to: total };
+        state.hint = '已核对另外 ' + seg.votes + ' 个分 P 的片尾';
+      } else if (response?.retryable && !retry) {
+        state.retryAt = Date.now() + 30000;
+        state.hint = '片尾预览图连接中断，播放中将自动重试一次';
+      } else {
+        state.hint = response?.ok ? '未找到足够一致的分 P 片尾' : '片尾预览图暂不可用，可点重新识别';
+      }
+      refresh();
+    });
+    forceEnding = false;
+  }
+
   function seriesLabel() {
     return seriesKey.startsWith('ugc:') ? '本投稿' : '本季';
   }
@@ -163,6 +205,10 @@
     if (segments.some((s) => s.src === 'suggestion')) hint = '章节建议仅供手动跳过，可在下方开启自动跳过';
     const fpStatus = learning ? [learning.status, learning.signal].filter(Boolean).join(' · ') : '';
     if (fpStatus && !info.chapters?.length) hint = '';
+    const ed = segments.find(s => s.type === 'ed');
+    if (ending && !ed) hint = ending.hint;
+    if (ed?.src === 'peerEnding') hint = ending.hint;
+    if (ed?.src === 'peerEndingHint') hint = ending.hint + '，仅提示';
     const waiting = previous ? '正在切换视频' : durationMismatch(video) ? '时长不符，暂停自动跳过' : '';
     return {
       media: media && { ...media, label: describeMedia(media) },
@@ -185,7 +231,7 @@
 
   function refresh() {
     segments = disabled() ? [] : R.selectSegments({
-      media, info, duration, settings, loading, fingerprints: learning?.ranges, local: marks[media?.key], series: marks[seriesKey],
+      media, info, duration, settings, loading, peerEnding: ending?.segment, fingerprints: learning?.ranges, local: marks[media?.key], series: marks[seriesKey],
     });
     render();
   }
@@ -205,6 +251,8 @@
 
   async function recognize(force = false) {
     stopLearning();
+    ending = null;
+    forceEnding = force;
     const ticket = ++sequence;
     loading = !!route;
     prefetched = false;
@@ -239,8 +287,8 @@
     // 较长的 ED 可能在常规预取窗口前就触发切集。提前到自动动作前 15 秒，但不越过正片中点。
     let start = total - Math.min(90, total * 0.15);
     if (settings.autoSkip && settings.autoSkipEd && settings.edAction !== 'pause') {
-      const ed = segments.find(s => s.type === 'ed' && !['suggestion', 'audioHint', 'visualHint'].includes(s.src));
-      if (ed && total - ed.from <= 300) start = Math.min(start, Math.max(total / 2, ed.from - 15));
+      const ed = segments.find(s => s.type === 'ed' && !['suggestion', 'audioHint', 'visualHint', 'peerEndingHint'].includes(s.src));
+      if (ed && total - ed.from <= (ed.src === 'peerEnding' ? 480 : 300)) start = Math.min(start, Math.max(total / 2, ed.from - 15));
     }
     if (video.currentTime < start) return;
     const current = parseMedia(location.href);
@@ -304,6 +352,7 @@
       refresh();
     }
     if (!video) {
+      syncEnding(null, 0, true);
       syncLearning(null, true);
       return verifyNavigation(null, true);
     }
@@ -317,6 +366,7 @@
       refresh();
     }
     const mismatch = durationMismatch(video);
+    syncEnding(video, total, mismatch);
     verifyNavigation(video, mismatch);
     if (!previous && !mismatch) prefetchNext(video, total);
     syncLearning(video, mismatch);
@@ -587,6 +637,7 @@
       if (learning?.video === e.target) learning.poll();
     });
     listen(window, 'pagehide', () => {
+      ending = null;
       engine.clearUndo();
       stopLearning();
       refresh();

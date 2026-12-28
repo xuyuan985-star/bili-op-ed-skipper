@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { loadPreview } from '../lib/preview.js';
+import { loadEndingPreview, loadPreview } from '../lib/preview.js';
 
 const media = { id: 'BV1AbcdEFghi', cid: 4567, duration: 1200 };
 const path = '//bimp.hdslb.com/videoshotpvhdboss/4567_ab12cd-0001.jpg';
@@ -183,4 +183,116 @@ test('共享六秒预算，解码超时后即使位图迟到也释放且不采�
   await Promise.resolve();
   assert.equal(f.closed, 1);
   assert.equal(f.tiles.length, 0);
+});
+
+const tailMedia = { ...media, duration: 1647 };
+
+function endingFixture(t, count = 330) {
+  const f = fixture(t);
+  f.data.index = [0, ...Array.from({ length: count }, (_, i) => 5 * i)];
+  f.data.image = [1, 2, 3, 4].map(n => path.replace('0001.jpg', '000' + n + '.jpg'));
+  f.sheet = () => {
+    const last = f.calls.at(-1).url.endsWith('-0004.jpg');
+    f.bitmap.height = last ? Math.ceil((count - 300) / 10) * 270 : 2700;
+    return new Response(header(4800, f.bitmap.height));
+  };
+  return f;
+}
+
+test('330 帧片尾先读第四张图，按需补读第三张并保持最近 510 秒的全片时间轴', async t => {
+  const f = endingFixture(t);
+  const first = new AbortController(), next = new AbortController();
+  const tail = await loadEndingPreview(tailMedia, first.signal);
+  assert.equal(tail.ok, true);
+  assert.equal(tail.frames.length, 30);
+  assert.deepEqual(tail.frames[0], [1500, 1]);
+  assert.deepEqual(tail.frames.at(-1), [1645, 30]);
+  assert.deepEqual(f.tiles[0], [0, 0, 480, 270]);
+  assert.deepEqual(f.tiles[29], [4320, 540, 480, 270]);
+  assert.equal(f.calls.length, 2);
+  assert.equal(f.closed, 1);
+
+  const original = structuredClone(tail.frames);
+  const frames = await tail.extend(next.signal);
+  assert.deepEqual(tail.frames, original, '不能修改其他标签页仍在比对的末图');
+  assert.deepEqual(f.calls.map(c => c.url), [
+    'https://api.bilibili.com/x/player/videoshot?bvid=BV1AbcdEFghi&cid=4567&index=1',
+    'https:' + f.data.image[3], 'https:' + f.data.image[2],
+  ]);
+  for (const [i, { options }] of f.calls.entries()) {
+    assert.equal(options.signal, i < 2 ? first.signal : next.signal);
+    assert.equal(options.credentials, 'omit');
+    assert.equal(options.redirect, 'error');
+    assert.equal(options.referrerPolicy, 'no-referrer');
+  }
+  assert.deepEqual(frames.map(([time]) => time), Array.from({ length: 102 }, (_, i) => 1140 + i * 5));
+  assert.deepEqual(frames.slice(71, 73), [[1495, 102], [1500, 1]]);
+  assert.deepEqual(f.tiles[30], [3840, 540, 480, 270]);
+  assert.equal(f.closed, 2);
+});
+
+test('片尾元数据断线时在同一超时预算内恢复，HTTP 拒绝则不重试', async t => {
+  const f = endingFixture(t);
+  const meta = f.meta;
+  const { signal } = new AbortController();
+  let attempts = 0;
+  f.meta = () => {
+    if (!attempts++) throw new TypeError('network');
+    return meta();
+  };
+  const tail = await loadEndingPreview(tailMedia, signal);
+  assert.ok(tail.ok);
+  assert.equal(attempts, 2);
+  assert.equal(f.calls.length, 3);
+  assert.ok(f.calls.every(c => c.options.signal === signal));
+
+  f.meta = () => new Response(null, { status: 403 });
+  await assert.rejects(loadEndingPreview(tailMedia, signal));
+  assert.equal(f.calls.length, 4);
+});
+
+test('末行未填满时只采样索引覆盖的格子，末帧无信息仍保留其时间', async t => {
+  const f = endingFixture(t, 321);
+  f.hash = () => f.tiles.length === 21 ? null : f.tiles.length;
+  const tail = await loadEndingPreview({ ...media, duration: 1602 }, new AbortController().signal);
+  assert.equal(tail.frames.length, 21);
+  assert.deepEqual(tail.frames.at(-1), [1600, null]);
+  assert.deepEqual(f.tiles.at(-1), [0, 540, 480, 270]);
+  assert.equal(f.tiles.length, 21);
+  assert.equal(f.closed, 1);
+  f.sheet = () => new Response(header(4800, 540));
+  await assert.rejects(loadEndingPreview({ ...media, duration: 1602 }, new AbortController().signal));
+  assert.equal(f.decodes, 1, '少了最后一行，在解码前拒绝');
+});
+
+test('只核验即将读取的图集，末图和按需读取的前一张都必须匹配 CID 与图号', async t => {
+  const f = endingFixture(t);
+  const signal = new AbortController().signal;
+  const [, , third, fourth] = f.data.image;
+  f.data.image[0] = f.data.image[1] = 'unused';
+  for (const url of [third, fourth.replace('4567', '7654'), '//i0.hdslb.com/bfs/videoshot/4567.jpg']) {
+    f.data.image[3] = url;
+    await assert.rejects(loadEndingPreview(tailMedia, signal));
+  }
+  assert.equal(f.calls.length, 3);
+  assert.equal(f.decodes, 0);
+  f.data.image[3] = fourth;
+  for (const url of [fourth, third.replace('4567', '7654')]) {
+    f.data.image[2] = url;
+    const tail = await loadEndingPreview(tailMedia, signal);
+    const before = f.calls.length;
+    await assert.rejects(tail.extend(signal));
+    assert.equal(f.calls.length, before);
+  }
+  assert.equal(f.closed, 2);
+});
+
+test('末图已经覆盖最近 510 秒时不再向前请求，窗口起点恰好命中也保留', async t => {
+  const f = endingFixture(t);
+  f.data.index = [0, ...Array.from({ length: 330 }, (_, i) => i * 17)];
+  const tail = await loadEndingPreview({ ...media, duration: 5610 }, new AbortController().signal);
+  assert.deepEqual(tail.frames[0], [5100, 1]);
+  assert.equal(tail.frames.length, 30);
+  assert.equal(tail.extend, undefined);
+  assert.equal(f.calls.length, 2);
 });

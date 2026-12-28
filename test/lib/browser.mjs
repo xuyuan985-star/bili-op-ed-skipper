@@ -43,6 +43,11 @@ export async function debugPort(profile, child) {
 
 export async function locateExtension(targets, root, connect, evaluate) {
   const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
+  // 运行时返回的是本地化后的扩展名，仓库清单里保存的是消息键。
+  const key = /^__MSG_(\w+)__$/.exec(manifest.name)?.[1];
+  const expectedName = key ? JSON.parse(fs.readFileSync(
+    path.join(root, '_locales', manifest.default_locale, 'messages.json'), 'utf8',
+  ))[key].message : manifest.name;
   const matches = [];
   for (const t of targets) {
     if (t.type !== 'service_worker' || !/^chrome-extension:\/\/[a-p]{32}\/background\.js$/.test(t.url)) continue;
@@ -50,7 +55,7 @@ export async function locateExtension(targets, root, connect, evaluate) {
     try {
       client = await connect(t.webSocketDebuggerUrl);
       const actual = await evaluate(client, 'chrome.runtime.getManifest()');
-      if (actual?.name === manifest.name && actual.version === manifest.version &&
+      if (actual?.name === expectedName && actual.version === manifest.version &&
           actual.action?.default_popup === manifest.action.default_popup) matches.push(t);
     } catch {
       // 浏览器可能已停止空闲的 worker。

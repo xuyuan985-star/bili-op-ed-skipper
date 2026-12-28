@@ -1,0 +1,116 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { compareEndings, loadEnding } from '../lib/ending.js';
+import '../lib/parse.js';
+import '../lib/rules.js';
+import '../content/engine.js';
+
+function hash(i) {
+  let x = Math.imul(i ^ 0x68967ac4, 0x7feb352d);
+  x = Math.imul(x ^ (x >>> 15), 0x846ca68b);
+  return (x ^ (x >>> 16)) >>> 0;
+}
+
+function part(page, { duration = 1647, length = 377, extra = 0, staticLead = 0 } = {}) {
+  const frames = [];
+  for (let t = duration - 507; t < duration; t += 5) {
+    const left = duration - t;
+    const shared = left <= length && left > extra;
+    const value = shared ? left > length - staticLead ? hash(8000) : hash(left) : hash(left + 20000 * page);
+    frames.push([t, value]);
+  }
+  return { page, cid: String(100 + page), duration, frames };
+}
+
+test('空库多 P 片尾按倒计时对齐，低信息转场只允许一格，保留首格安全余量', () => {
+  const a = part(1), b = part(2), c = part(3, { duration: 1817 });
+  for (const p of [a, b, c]) p.frames.find(([time]) => p.duration - time === 367)[1] = null;
+  assert.deepEqual(compareEndings(b, [a, c]), { type: 'ed', from: 1271, to: 1647, votes: 2 });
+  assert.equal(compareEndings(b, [a, b, { ...c, cid: a.cid }]).votes, 1);
+  for (const p of [a, b, c]) p.frames.at(-7)[1] = null;
+  assert.equal(compareEndings(a, [b, c]), null);
+});
+
+test('不同正文或彩蛋、仅尾卡相似、整段重复且不见起点都不跳', () => {
+  const a = part(1), b = part(2);
+  for (const c of [part(3, { length: 0 }), part(3, { length: 12 }), part(3, { extra: 25 }), part(3, { extra: 3 })]) {
+    assert.equal(compareEndings(c, [a, b]), null);
+  }
+  for (const length of [420, 520]) {
+    const [x, y, z] = [1, 2, 3].map(page => part(page, { length }));
+    assert.equal(compareEndings(x, [y, z]), null);
+  }
+  for (const p of [a, b]) p.frames.at(-1)[1] = null;
+  assert.equal(compareEndings(a, [b]), null);
+});
+
+test('连续固定机位不并入动态片尾，静止或短循环不构成片尾', () => {
+  const [a, b, c] = [1, 2, 3].map(page => part(page, { staticLead: 130 }));
+  const result = compareEndings(b, [a, c]);
+  assert.ok(result && result.from >= 1400 && result.from <= 1411);
+  for (const period of [1, 2, 3]) {
+    for (const p of [a, b, c]) for (const row of p.frames) if (row[0] >= 1270) row[1] = hash(row[0] % period);
+    assert.equal(compareEndings(b, [a, c]), null);
+  }
+});
+
+test('参考分 P 给出不同起点、取样过稀、时间戳偏离都不套用长区间', () => {
+  const a = part(1), b = part(2), c = part(3, { length: 207 });
+  assert.equal(compareEndings(a, [b, c]), null);
+  assert.equal(compareEndings(a, [{ ...b, frames: b.frames.filter((_, i) => i % 2) }]), null);
+  assert.equal(compareEndings(a, [{ ...b, duration: 1644 }]), null);
+  assert.equal(compareEndings(a, [a, null]), null);
+});
+
+test('分 P 自动跳过必须有两票，人工、固定时长、章节、仅提示偏好均优先', () => {
+  const select = (votes, settings = {}, options = {}) => globalThis.BiliOpedRules.selectSegments({
+    media: { key: 'v:bvexample:p2', kind: 'video' }, duration: 1647, info: { ok: true, chapters: [] },
+    settings: { ...globalThis.BiliOpedParse.SETTINGS_DEFAULTS, ...settings },
+    peerEnding: { type: 'ed', from: 1271, to: 1647, votes }, ...options,
+  })[0];
+  assert.equal(select(2).src, 'peerEnding');
+  assert.equal(select(1).src, 'peerEndingHint');
+  assert.equal(select(2, { ugcEnding: 'suggest' }).src, 'peerEndingHint');
+  assert.equal(select(2, { ugcEnding: 'off' }), undefined);
+  for (const ugcFingerprint of ['cautious', 'suggest']) {
+    assert.equal(select(2, { ugcFingerprint }).src, 'peerEndingHint');
+  }
+  assert.equal(select(2, { fixedEdSec: 90 }).src, 'fixed');
+  assert.equal(select(2, {}, { local: { ed: { from: 1500, to: 1600 } } }).src, 'manual');
+  assert.equal(select(2, {}, { series: { ed: { from: 1500, to: 1600 } } }).src, 'series');
+  const info = { ok: true, chapters: [{ content: '彩蛋', from: 1640, to: 1647 }] };
+  assert.equal(select(2, {}, { info }), undefined);
+  let calls = 0;
+  const video = { duration: 1647, currentTime: 1272, readyState: 4 };
+  const engine = new globalThis.BiliOpedEngine({ send() { calls++; return 'player'; }, current: () => true, notify() {} });
+  engine.step(video, [select(1)], globalThis.BiliOpedParse.SETTINGS_DEFAULTS, false);
+  assert.equal(calls, 0);
+  engine.step(video, [select(2)], globalThis.BiliOpedParse.SETTINGS_DEFAULTS, false);
+  assert.equal(calls, 1);
+});
+
+test('超时或断线允许稍后补查，HTTP 拒绝和无预览数据都不自动补查', async t => {
+  const media = {
+    id: 'BVExample', page: 2, cid: '32', duration: 1647,
+    peers: [{ cid: '33', page: 3, duration: 1647 }],
+  };
+  let fail = () => { throw new TypeError('network'); };
+  const fetch = t.mock.method(globalThis, 'fetch', async () => fail());
+  assert.deepEqual(await loadEnding(media), { ok: false, retryable: true });
+  assert.equal(fetch.mock.callCount(), 4);
+  fail = () => new Response('', { status: 403 });
+  assert.deepEqual(await loadEnding(media), { ok: false, retryable: false });
+  fail = () => Response.json({ code: 0, data: {} });
+  assert.deepEqual(await loadEnding(media), { ok: false, retryable: false });
+  assert.equal(fetch.mock.callCount(), 8);
+});
+
+test('无合规候选时不联网', async t => {
+  const fetch = t.mock.method(globalThis, 'fetch', async () => { throw Error('unexpected request'); });
+  const media = { id: 'BVExample', page: 2, cid: '32', duration: 1647 };
+  for (const peers of [[], [media], [{ ...media, cid: '99' }], [{ ...media, page: 5 }],
+    [{ cid: ['99'], page: 3, duration: 1647 }], [{ cid: '88', page: 1, duration: 12 }]]) {
+    assert.equal((await loadEnding({ ...media, peers })).ok, false);
+  }
+  assert.equal(fetch.mock.callCount(), 0);
+});

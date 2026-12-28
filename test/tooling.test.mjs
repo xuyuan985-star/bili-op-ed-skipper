@@ -10,6 +10,20 @@ import { locateExtension, debugPort } from './lib/browser.mjs';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const manifest = JSON.parse(fs.readFileSync(path.join(root, 'manifest.json'), 'utf8'));
 
+const messages = JSON.parse(fs.readFileSync(
+  path.join(root, '_locales', manifest.default_locale, 'messages.json'), 'utf8',
+));
+const installed = { ...manifest, name: messages.extensionName.message };
+
+test('商店包中名称与简介均使用简体中文资源', () => {
+  assert.equal(manifest.default_locale, 'zh_CN');
+  assert.equal(manifest.name, '__MSG_extensionName__');
+  assert.equal(manifest.description, '__MSG_extensionDescription__');
+  assert.equal(installed.name, manifest.action.default_title);
+  assert.ok(messages.extensionDescription.message.includes('片尾'));
+  assert.ok(messages.extensionDescription.message.length <= 132);
+});
+
 function temporaryFolder(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oped-test-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -26,7 +40,7 @@ test('调试目标按扩展名称、版本与弹窗匹配，缺失或有重名�
   const run = targets => locateExtension(targets, root, async id => ({
     id, close: () => closed.push(id),
   }), async ({ id }) => id === 'a' ? { ...manifest, name: '另一扩展' } :
-    id === 'b' ? { ...manifest, version: '0' } : manifest);
+    id === 'b' ? { ...installed, version: '0' } : installed);
   assert.equal(await run([one, two, three]), three);
   assert.deepEqual(closed, ['a', 'b', 'c']);
   await assert.rejects(run([one, two]), /匹配数量 0/);

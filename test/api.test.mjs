@@ -296,6 +296,38 @@ test('仅同一投稿完整分 P 共享标记，按实际 P 号给出下一 P，
   assert.ok(calls.every((call) => call.pathname === '/x/player/pagelist'));
 });
 
+test('首 P 从同一份分 P 列表选出片尾参考，至多三集，不依赖章节或历史记录', async (t) => {
+  const data = Array.from({ length: 52 }, (_, i) => ({
+    page: String(i + 1), cid: 42000000000 + i, duration: '1647', part: '不传出其他分 P 标题',
+  })).reverse();
+  const calls = mockFetch(t, { code: 0, data });
+  const first = await fetchSkip(video);
+  assert.deepEqual(first.endingPeers, [
+    { page: 2, cid: '42000000001', duration: 1647 },
+    { page: 3, cid: '42000000002', duration: 1647 },
+    { page: 4, cid: '42000000003', duration: 1647 },
+  ]);
+  assert.deepEqual((await fetchSkip(video)).endingPeers, first.endingPeers);
+  assert.deepEqual(calls.map(c => c.pathname), ['/x/player/pagelist']);
+});
+
+test('片尾参考按页距及实际时长差排序，跳过短片或时长无效的分 P', async (t) => {
+  const data = [1644, 1767, 1647, 1648, 59, null, 'bad', 60].map((duration, i) =>
+    ({ page: i + 1, cid: String(201 + i), duration }));
+  mockFetch(t, { code: 0, data }, { code: 0, data }, { code: 0, data }, { code: 0, data: [
+    { ...data[0] }, { ...data[1], duration: ' ' }, { ...data[2], duration: 59 },
+  ] });
+  const at = page => fetchSkip({ ...video, page });
+  assert.deepEqual((await at(3)).endingPeers, [
+    { page: 4, cid: '204', duration: 1648 },
+    { page: 2, cid: '202', duration: 1767 },
+    { page: 1, cid: '201', duration: 1644 },
+  ]);
+  assert.deepEqual((await at(8)).endingPeers.map(p => p.page), [4, 3, 2]);
+  assert.equal((await at(5)).endingPeers, undefined);
+  assert.equal((await at(1)).endingPeers, undefined);
+});
+
 test('投稿共享键统一 BV 前缀，保留编号本身的大小写', async (t) => {
   const calls = mockFetch(t, pages);
   const first = await fetchSkip({ ...video, id: 'bv1AbC' });
@@ -317,6 +349,7 @@ test('单 P、缺号、重复、错投稿或无法核对 cid 时不共享标记�
     assert.equal(current.cid, 20);
     assert.equal(current.seriesKey, '', JSON.stringify(rows));
     assert.equal(current.nextMedia, undefined);
+    assert.equal(current.endingPeers, undefined);
   }
   assert.match((await fetchSkip(video, { force: true })).error, /重复/);
 });
@@ -491,6 +524,7 @@ test('后台按清单补注入，透传查询选项；预取忽略 force、复�
   const warmed = await send({ cmd: 'getSkip', media: second });
   assert.equal(warmed.cached, true);
   assert.equal(warmed.cid, 22);
+  assert.deepEqual(warmed.endingPeers, [{ page: 1, cid: '20', duration: 15500 }]);
   assert.deepEqual(warmed.chapters, []);
 
   // 章节模式的 key 独立。部分失败和整个请求失败都不写缓存，正式查询能重试。

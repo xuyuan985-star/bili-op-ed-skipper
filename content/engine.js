@@ -8,7 +8,7 @@
     seg.type === 'ed' && ['pause', 'next'].includes(settings.edAction) ? settings.edAction : 'seek';
 
   function automatic(seg, settings) {
-    return !['suggestion', 'audioHint', 'visualHint'].includes(seg.src) && settings.enabled && settings.autoSkip &&
+    return !['suggestion', 'audioHint', 'visualHint', 'peerEndingHint'].includes(seg.src) && settings.enabled && settings.autoSkip &&
       (seg.type === 'op' ? settings.autoSkipOp : settings.autoSkipEd);
   }
 

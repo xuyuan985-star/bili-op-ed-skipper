@@ -169,8 +169,10 @@ def check_tabs(popup, page, worker, screenshots):
     expect(apply).to_contain_text('确认覆盖')
     before = worker.evaluate("async () => (await chrome.storage.local.get('marks')).marks")
     assert before == {'v:bvanother:p1': {'op': {'from': 1, 'to': 5}}}, before
-    apply.click()
-    expect(popup.locator('#data-note')).to_contain_text('跳过 1 条')
+    popup.locator('#btn-import-apply.armed:not([aria-busy])').press('Enter')
+    # 确认前的预览也包含“跳过 1 条”。必须等后台完成写入、导入面板关闭后再读。
+    expect(popup.locator('#import-panel')).to_be_hidden()
+    expect(popup.locator('#data-note')).to_contain_text('更新 1 段，跳过 1 条')
     after = worker.evaluate("async () => (await chrome.storage.local.get('marks')).marks")
     assert sorted(after) == ['ep:36', 'v:bvanother:p1'], after
     assert after['v:bvanother:p1'] == {'op': {'from': 2, 'to': 7}, 'ed': {'from': 40, 'to': 50}}, after
@@ -195,8 +197,11 @@ def check_tabs(popup, page, worker, screenshots):
     expect(popup.locator('#mark-count')).to_contain_text('2 条')
     assert worker.evaluate("async () => (await chrome.storage.local.get('marks')).marks") == after
     popup.locator('#btn-wipe').click()
+    confirm = popup.locator('#btn-wipe.armed:not([aria-busy])')
+    expect(confirm).to_contain_text('再点一次清空')
     assert worker.evaluate("async () => (await chrome.storage.local.get('marks')).marks") == after
-    popup.locator('#btn-wipe').click()
+    # 仅当第一次异步查询结束、按钮仍在确认期内才发第二次操作。
+    confirm.press('Enter')
     expect(popup.locator('#mark-count')).to_contain_text('0 条')
     assert worker.evaluate("async () => (await chrome.storage.local.get('marks')).marks") == {}
     print('PASS MV3 worker serializes marking, clearing one video and confirmed wipe')
@@ -283,7 +288,7 @@ def check(context, native, screenshots):
       'fpClip:88': {cid:'88'}, marks:{'v:bvanother:p1':{op:{from:1,to:5}}}
     })''')
     popup.locator('#fp-clear').click()
-    popup.locator('#fp-clear').click()
+    popup.locator('#fp-clear.armed:not([aria-busy])').press('Enter')
     expect(popup.locator('#fp-note')).to_contain_text('指纹已清空')
     expect(fp_mode).to_have_value('off')
     local = worker.evaluate('() => chrome.storage.local.get(null)')

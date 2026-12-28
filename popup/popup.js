@@ -8,7 +8,7 @@
   const switches = ['enabled', 'autoSkipOp', 'autoSkipEd', 'preferManual', 'showPanel', 'showToast',
     'autoCollapseFullscreen', 'hideInMini', 'prefetchNext', 'panelCollapsed', 'ugcPreview'];
   const numbers = ['delaySec', 'fixedOpSec', 'fixedEdSec'];
-  const modes = ['edAction', 'ugcChapters', 'ugcFingerprint'];
+  const modes = ['edAction', 'ugcChapters', 'ugcEnding', 'ugcFingerprint'];
 
   let tabId, state, activeVideo = '';
   let injectTried = false, canInject = false;
