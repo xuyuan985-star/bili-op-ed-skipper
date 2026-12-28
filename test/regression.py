@@ -29,6 +29,7 @@ BOOTSTRAP = r"""async opts => {
   function video(node) {
     return Object.defineProperties(node, {
       currentTime: {value: 0, writable: true},
+      currentSrc: {value: opts.src || '', writable: true},
       duration: {value: 1500, writable: true},
       paused: {value: false, writable: true},
       seeking: {value: false, writable: true},
@@ -57,6 +58,11 @@ BOOTSTRAP = r"""async opts => {
       let result;
       for (const fn of listeners) fn({cmd, ...extra}, {}, response => {result = response});
       return result;
+    },
+    msgAsync(cmd, extra = {}) {
+      return new Promise(resolve => {
+        for (const fn of listeners) fn({cmd, ...extra}, {}, resolve);
+      });
     },
     panel(id) {
       return document.querySelector('#bili-oped-host').shadowRoot.getElementById(id);
@@ -93,6 +99,12 @@ BOOTSTRAP = r"""async opts => {
       sendMessage(m, cb) {
         f.messages.push(m);
         if (m.cmd === 'editMarks') return window.editMarks(m).then(cb);
+        if (m.cmd === 'editPreference') {
+          const write = async () => cb(opts.preferenceError ? {ok:false, error:'模拟保存失败'} : await window.editPreference(m));
+          if (opts.holdPreference) f.finishPreference = write;
+          else void write();
+          return;
+        }
         if (m.cmd === 'prefetch') return respond(cb, {ok: true});
         if (m.cmd !== 'getSkip') throw Error(m.cmd);
         f.lookups.push(m);
@@ -149,7 +161,7 @@ BOOTSTRAP = r"""async opts => {
     return {ok: true, text: async () => JSON.stringify(payload), json: async () => payload};
   };
   window.lookup = (await import('/lib/bili-api.js')).fetchSkip;
-  window.editMarks = (await import('/lib/mark-store.js')).editMarks;
+  ({editMarks: window.editMarks, editPreference: window.editPreference} = await import('/lib/mark-store.js'));
 }"""
 
 
@@ -335,8 +347,12 @@ class Playback(unittest.TestCase):
         self.assertEqual(self.js("fixture.syncWrites.length"), 1)
         pos = self.js("fixture.settings.panelPos")
         self.assertTrue(0 < pos['x'] < 1 and 0 < pos['y'] < 1)
+        # 模拟时钟不能驱动浏览器原生的 resize，等待真正的布局事件。
+        self.js("""() => {
+            fixture.resized = new Promise(done => window.addEventListener('resize', () => done(true), {once:true}));
+        }""")
         self.page.set_viewport_size({'width': 680, 'height': 460})
-        self.advance(100)
+        self.js("fixture.resized")
         card = self.page.locator('#bili-oped-host #card').bounding_box()
         self.assertAlmostEqual(card['x'], pos['x'] * (680 - card['width']), delta=1)
         self.assertAlmostEqual(card['y'], pos['y'] * (460 - card['height']), delta=1)
@@ -549,6 +565,27 @@ class Playback(unittest.TestCase):
         self.at(133, 2000)
         self.assert_playback(133, [])
 
+    def test_disable_blocks_auto_skip_while_background_saves(self):
+        self.open(holdPreference=True)
+        self.at(1339.9)
+        self.js("fixture.writing = fixture.msgAsync('toggleDisabled'); void 0")
+        self.at(1340.05)
+        self.assert_playback(1340.05, [])
+        self.assertTrue(self.state()['disabled'])
+        self.js("fixture.finishPreference()")
+        self.assertTrue(self.js("fixture.writing")['ok'])
+        self.assertTrue(self.js("fixture.saved.disabled['ep:101']"))
+        self.assert_playback(1340.05, [])
+
+    def test_disable_returns_storage_error_and_recovers(self):
+        self.open(preferenceError=True)
+        result = self.js("fixture.msgAsync('toggleDisabled')")
+        self.assertFalse(result['ok'])
+        self.assertIn('模拟保存失败', result['error'])
+        self.assertFalse(self.state()['disabled'])
+        self.at(1341)
+        self.assert_playback(1429, [1429])
+
     def test_manual_skip_with_auto_off(self):
         self.open(settings={'autoSkip': False})
         self.at(133)
@@ -575,7 +612,30 @@ class Playback(unittest.TestCase):
         self.advance(1200)
         self.assertIn(('ed', 1340, 1429), self.ranges())
         self.assert_playback(1341, [])
+        self.js("fixture.v.dispatchEvent(new Event('seeked'))")
+        self.advance(350)
+        self.assert_playback(1341, [])
         self.at(133)
+        self.assert_playback(231, [231])
+
+    def test_new_source_before_url_cannot_apply_old_marks(self):
+        self.open('ep102', src='blob:first', marks={'ep:102': {'op': {'from': 10, 'to': 60}}})
+        self.at(1400)
+        self.js("""fixture.v.currentSrc = 'blob:second'; fixture.v.currentTime = 11;
+                   fixture.v.dispatchEvent(new Event('loadedmetadata'))""")
+        self.advance(300)
+        self.assert_playback(11, [])
+        self.js("history.pushState({}, '', '/bangumi/play/ep101')")
+        self.advance(800)
+        self.assertEqual(self.state()['waiting'], '')
+        self.at(133)
+        self.assert_playback(231, [231])
+
+    def test_quality_switch_does_not_permanently_suspend_skipping(self):
+        self.open(src='blob:first')
+        self.at(131)
+        self.js("fixture.v.currentSrc = 'blob:new-quality'")
+        self.at(133, 1250)
         self.assert_playback(231, [231])
 
     def test_resume_event_can_be_first_signal_of_navigation(self):
@@ -787,6 +847,22 @@ class Playback(unittest.TestCase):
         self.at(0, 1200)
         self.assertEqual(self.toasts().count('已切到下一集'), 1)
         self.assertEqual(self.js('fixture.attempts'), 1)
+
+    def test_next_source_before_slow_url_confirms_once(self):
+        self.open(src='blob:first', settings={'edAction': 'next'})
+        self.js('() => {fixture.attempts = 0; player.next = () => ++fixture.attempts}')
+        self.at(1341, 600)
+        self.js("""fixture.v.currentSrc = 'blob:second'; fixture.v.currentTime = 133;
+                   fixture.v.dispatchEvent(new Event('loadedmetadata'))""")
+        self.advance(950)
+        self.assert_playback(133, [])
+        self.assertNotIn('已切到下一集', self.toasts())
+        self.js("history.pushState({}, '', '/bangumi/play/ep102')")
+        self.advance(1250)
+        self.assertEqual(self.toasts().count('已切到下一集'), 1)
+        self.assertEqual(self.js('fixture.attempts'), 1)
+        self.assertEqual(self.state()['waiting'], '')
+        self.assert_playback(133, [])
 
     def test_next_waits_for_navigation(self):
         self.next_accepted()

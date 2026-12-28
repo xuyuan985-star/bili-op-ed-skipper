@@ -54,6 +54,80 @@ test('连续固定机位不并入动态片尾，静止或短循环不构成片�
   }
 });
 
+test('多画面的循环背景不能代替片尾，动态片尾之后的循环背景可以保留', () => {
+  for (const [length, period] of [[117, 4], [117, 8], [377, 9]]) {
+    const [a, b, c] = [1, 2, 3].map(page => part(page, { length }));
+    for (const p of [a, b, c]) for (const row of p.frames) {
+      if (p.duration - row[0] <= length) row[1] = hash(Math.floor(row[0] / 5) % period);
+    }
+    assert.equal(compareEndings(a, [b, c]), null, '每轮 ' + period + ' 格');
+    if (length === 377) {
+      for (const p of [a, b, c]) p.frames.find(([time]) => time === 1270 + period * 5)[1] = null;
+      assert.equal(compareEndings(a, [b, c]), null, '第二轮开头遇到淡出也能识别循环');
+    }
+  }
+  const [a, b, c] = [1, 2, 3].map(page => part(page));
+  for (const p of [a, b, c]) for (const row of p.frames) {
+    if (row[0] === 1280) row[1] = null;
+    if (row[0] >= 1340) row[1] = hash(Math.floor(row[0] / 5) % 4);
+  }
+  assert.deepEqual(compareEndings(a, [b, c]), { type: 'ed', from: 1271, to: 1647, votes: 2 });
+});
+
+test('片尾起点前的两个不同画面必须相邻，不能拿更早的稀疏样本凑数', () => {
+  for (const missing of [1260, 1265]) {
+    const [a, b, c] = [1, 2, 3].map(page => part(page));
+    for (const p of [a, b, c]) p.frames = p.frames.filter(([time]) => time !== missing);
+    assert.equal(compareEndings(a, [b, c]), null);
+  }
+});
+
+test('参考分 P 的末图只剩一格不同画面时，补读前一张图集确认起点', async t => {
+  const parts = [1, 2, 3].map(page => part(page, { duration: page === 1 ? 1652 : 1647, length: 142 }));
+  const sheets = [];
+  // 用模拟的缩略图解码器保留实际网络路径、图号和取格逻辑。模拟帧头末尾两字节标识分 P 和图号。
+  t.mock.method(globalThis, 'fetch', async url => {
+    const u = new URL(url);
+    if (u.hostname === 'api.bilibili.com') {
+      const cid = u.searchParams.get('cid');
+      const { duration } = parts.find(p => p.cid === cid);
+      return Response.json({ code: 0, data: {
+        cid, index: [0, ...Array.from({ length: Math.ceil(duration / 5) }, (_, i) => i * 5)],
+        image: [1, 2, 3, 4].map(n => '//bimp.hdslb.com/videoshotpvhdboss/' + cid + '_sample-000' + n + '.jpg'),
+        img_x_len: 10, img_y_len: 10, img_x_size: 8, img_y_size: 8,
+      } });
+    }
+    const [, cid, sheet] = u.pathname.match(/\/(\d+)_sample-000(\d)\.jpg$/);
+    sheets.push(cid + '/' + sheet);
+    return new Response(Uint8Array.of(255, 216, 255, 192, 0, 11, 8, 0, 80, 0, 80, 1, 1, 1, 1, cid, sheet));
+  });
+  const canvas = globalThis.OffscreenCanvas, decoder = globalThis.createImageBitmap;
+  t.after(() => {
+    if (canvas) globalThis.OffscreenCanvas = canvas;
+    else delete globalThis.OffscreenCanvas;
+    if (decoder) globalThis.createImageBitmap = decoder;
+    else delete globalThis.createImageBitmap;
+  });
+  globalThis.OffscreenCanvas = class { getContext() { return {}; } };
+  globalThis.createImageBitmap = async blob => {
+    const [cid, sheet] = new Uint8Array(await blob.arrayBuffer()).slice(-2);
+    return { width: 80, height: 80, close() {}, frames: parts[cid - 101].frames, sheet };
+  };
+  t.mock.method(globalThis.BiliOpedSampler, 'previewHash', (bitmap, ctx, x, y) => {
+    const time = ((bitmap.sheet - 1) * 100 + y / 8 * 10 + x / 8) * 5;
+    return bitmap.frames.find(row => row[0] === time)?.[1] ?? null;
+  });
+  const [current, ...peers] = parts;
+  const result = await loadEnding({ ...current, id: 'BVSheetEdge', peers });
+  assert.deepEqual(result.segment, { type: 'ed', from: 1511, to: 1652, votes: 2 });
+  assert.deepEqual(sheets.sort(), ['101/3', '101/4', '102/3', '102/4', '103/3', '103/4']);
+  // 只替换参考 P2 的最后两格，模拟当前分 P 与其中一份记忆在结尾分岔。
+  for (const row of peers[0].frames.slice(-2)) row[1] = ~row[1] >>> 0;
+  const changed = await loadEnding({ ...current, id: 'BVSheetEdge', peers }, true);
+  assert.deepEqual(changed.differentTails, ['102']);
+  assert.equal(changed.segment.votes, 1);
+});
+
 test('参考分 P 给出不同起点、取样过稀、时间戳偏离都不套用长区间', () => {
   const a = part(1), b = part(2), c = part(3, { length: 207 });
   assert.equal(compareEndings(a, [b, c]), null);
@@ -87,6 +161,20 @@ test('分 P 自动跳过必须有两票，人工、固定时长、章节、仅�
   assert.equal(calls, 0);
   engine.step(video, [select(2)], globalThis.BiliOpedParse.SETTINGS_DEFAULTS, false);
   assert.equal(calls, 1);
+});
+
+test('片尾图集能否决同一参考集的指纹外推，不影响其他集、明确的较早终点和人工规则', () => {
+  const select = (peer, to, local) => globalThis.BiliOpedRules.selectSegments({
+    media: { key: 'v:bvexample:p2', kind: 'video' }, duration: 600, info: { ok: true, chapters: [] },
+    settings: { ...globalThis.BiliOpedParse.SETTINGS_DEFAULTS, ugcFingerprint: 'auto' },
+    fingerprints: [{ type: 'ed', signal: 'visual', predicted: true, from: 576, to, peer }],
+    differentTails: ['101'], local,
+  })[0];
+  assert.equal(select('101', 600).src, 'visualHint');
+  assert.equal(select('101', 599.5).src, 'visualHint');
+  assert.equal(select('101', 588).src, 'visual');
+  assert.equal(select('103', 600).src, 'visual');
+  assert.equal(select('101', 600, { ed: { from: 576, to: 590 } }).src, 'manual');
 });
 
 test('超时或断线允许稍后补查，HTTP 拒绝和无预览数据都不自动补查', async t => {

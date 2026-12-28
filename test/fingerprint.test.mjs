@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { runInNewContext } from 'node:vm';
 import '../lib/parse.js';
 import '../lib/rules.js';
 import '../lib/fingerprint.js';
@@ -125,6 +127,21 @@ test('两集都自然播放到最后的 ED 可以学习，提前关闭不算完�
   assert.equal(end.to, 600);
 });
 
+test('延长确认复核贴近自然结尾的片尾中段，保护临时替换后半段的彩蛋', () => {
+  for (const channel of [1, 2]) {
+    const a = episode(1, 576, channel, 24);
+    const b = episode(2, 576, channel, 24);
+    b.learned = [play(session(b, [a]), b)];
+    const check = clip => play(new Matcher({ ...clip, history: [a, b], cautious: true }), clip);
+    const special = episode(3, 576, channel, 12);
+    assert.ok(!check(special)?.predicted);
+    const full = check(episode(4, 576, channel, 24));
+    assert.equal(full?.predicted, true);
+    assert.ok(full.observed >= 588 && full.observed < 592);
+    assert.equal(full.to, duration);
+  }
+});
+
 test('对同一前缀给出冲突终点的模板，不能提前跳转', () => {
   const a = episode(1, 0), b = episode(2, 12), c = episode(3, 25);
   const labels = { [a.key]: { op: { from: 0, to: 33 } }, [b.key]: { op: { from: 12, to: 32 } } };
@@ -182,6 +199,69 @@ function harness(t, alias, history = [], load = { ok: true, epoch: 3, history },
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve));
+
+test('P2 加载历史后清空 P1 的手动标记，旧边界不能再触发自动跳转', async () => {
+  // 从页面存储事件一直跑到真实跳转引擎。两次使用相同合成信号，只有清空标记这一步不同。
+  const scripts = ['learning', 'content'].map(name =>
+    readFileSync(new URL('../content/' + name + '.js', import.meta.url), 'utf8')).join('\n');
+  for (const clear of [false, true]) {
+    const marks = { [key]: { op: { from: 7, to: 43 } } };
+    const video = { duration, closest: () => null, currentTime: 0, currentSrc: 'blob:offline', paused: false, readyState: 4 };
+    const timers = new Map();
+    let onChange, sample, segment, loaded = false;
+    runInNewContext(scripts, {
+      URL, AbortController, performance, location: { href: 'https://www.bilibili.com/video/BVExample?p=2' },
+      document: { getElementsByTagName: () => [video], addEventListener() {} }, window: { addEventListener() {} },
+      setInterval(fn, ms) { timers.set(ms, fn); return ms; },
+      clearInterval(ms) { timers.delete(ms); },
+      BiliOpedParse: globalThis.BiliOpedParse, BiliOpedRules: globalThis.BiliOpedRules,
+      BiliOpedFingerprint: globalThis.BiliOpedFingerprint,
+      BiliOpedEngine: class extends globalThis.BiliOpedEngine {
+        constructor(options) { super({ ...options, send: () => 'none' }); }
+      },
+      BiliOpedPanel: class { render(state) { segment = state.segments[0]; } notify() {} },
+      BiliOpedSampler: class { sample() { return { a: sample, v: null }; } close() {} },
+      chrome: {
+        runtime: {
+          id: 'offline', onMessage: { addListener() {} },
+          sendMessage(msg, reply) {
+            if (msg.cmd === 'getSkip') reply({ ok: true, kind: 'video', cid: 2, duration, chapters: [] });
+            else if (msg.cmd === 'getVideoGroup') reply({ ok: true, group });
+            else if (msg.action === 'load') {
+              loaded = true;
+              reply({ ok: true, epoch: 0, history: [episode(1, 7)] });
+            } else reply({ ok: true });
+          },
+        },
+        storage: {
+          sync: { get: (_, reply) => reply({ ugcFingerprint: 'auto', ugcPreview: false }) },
+          local: { get: (_, reply) => reply({ marks }) },
+          onChanged: { addListener(fn) { onChange = fn; } },
+        },
+      },
+    });
+    await settle();
+    timers.get(250)();
+    await settle();
+    assert.ok(loaded);
+    if (clear) onChange({ marks: { oldValue: marks, newValue: {} } }, 'local');
+    await settle();
+    let jump = null;
+    for (const [bin, audio] of episode(2, 37).rows) {
+      const time = bin / 2 + 0.2;
+      video.currentTime = time;
+      sample = audio;
+      timers.get(100)();
+      timers.get(250)();
+      if (video.currentTime !== time) {
+        jump = video.currentTime;
+        break;
+      }
+    }
+    assert.equal(jump, clear ? null : 73);
+    assert.equal(segment?.src, clear ? 'audioHint' : 'audio');
+  }
+});
 
 test('查询合集失败时仅在同一投稿内学习，只写入时间格和两个指纹', async (t) => {
   const { learner, video, calls } = harness(t, '');

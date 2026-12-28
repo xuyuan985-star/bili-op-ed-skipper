@@ -171,10 +171,9 @@
     if (name && !/^[\p{Script=Han}a-zA-Z0-9 _-]{1,32}$/u.test(name)) {
       throw new Error('请使用中文、字母、数字、空格、短横线或下划线');
     }
-    const { fpAliases } = await chrome.storage.local.get({ fpAliases: {} });
-    if (name) fpAliases[id] = name;
-    else delete fpAliases[id];
-    await chrome.storage.local.set({ fpAliases });
+    const result = await chrome.runtime.sendMessage({ cmd: 'editPreference', field: 'fpAliases', key: id, value: name });
+    if (id !== activeVideo) return;
+    if (!result?.ok) throw new Error(result?.error || '系列名保存失败，请重试');
     message('fp-note', name ? '已保存，之后采集的指纹会进入此系列' : '已恢复自动分组');
   }
 
@@ -254,6 +253,7 @@
       await refreshState();
       throw new Error(result?.error || '请在 B 站播放页重试');
     }
+    if (cmd === 'toggleDisabled') return refreshState();
     setTimeout(refreshState, 200);
   }
 

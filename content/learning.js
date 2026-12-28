@@ -54,6 +54,7 @@
       if (this.closed || !this.current()) return;
       if (!data?.ok) return this.fail();
       this.epoch = data.epoch;
+      this.historyKeys = data.history.map(clip => clip.key);
       this.matcher = new Matcher({ ...data, cautious: this.cautious, group: this.group, cid: this.cid, duration: this.duration, marks });
       if (this.preview && this.matcher.needsPreview() && side(Math.floor(this.video.currentTime * 2), this.duration) === 'op') {
         // 不阻塞当前播放和实时判定，异步结果只供本次会话的片头交叉验证。

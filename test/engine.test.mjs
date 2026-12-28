@@ -22,6 +22,23 @@ function fixture({ via = 'player', type = 'op', src = 'official', edAction = 'ju
   return { video, seg, settings, calls, messages, engine, step, invalidate: () => { valid = false; } };
 }
 
+test('等待播放器确认时调高延迟，不提前执行原生补跳，达到新时间后仍可跳过', () => {
+  const { step, video, engine, settings, calls } = fixture();
+  step();
+  settings.delaySec = 5;
+  step(700);
+  assert.equal(video.currentTime, 11);
+  assert.equal(engine.active, null);
+  video.currentTime = 14.9;
+  step(300);
+  assert.equal(calls.length, 1);
+  video.currentTime = 15;
+  step(100);
+  step(700);
+  assert.equal(calls.length, 2);
+  assert.equal(video.currentTime, 60);
+});
+
 test('播放器吞掉命令时只允许一次同源原生重试，成功前不报喜', () => {
   const { step, calls, video, engine, messages } = fixture();
   step();

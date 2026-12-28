@@ -199,6 +199,14 @@ function endingFixture(t, count = 330) {
   return f;
 }
 
+test('只有开头 28 秒的索引不为片尾重复下载同一张图', async t => {
+  const f = fixture(t);
+  const tail = await loadEndingPreview({ ...media, duration: 120 }, new AbortController().signal, 7);
+  assert.equal(tail.ok, false);
+  assert.equal(f.calls.length, 1);
+  assert.equal(f.decodes, 0);
+});
+
 test('330 帧片尾先读第四张图，按需补读第三张并保持最近 510 秒的全片时间轴', async t => {
   const f = endingFixture(t);
   const first = new AbortController(), next = new AbortController();

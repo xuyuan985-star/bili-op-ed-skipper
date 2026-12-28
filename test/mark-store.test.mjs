@@ -1,21 +1,26 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { editMarks } from '../lib/mark-store.js';
+import { editMarks, editPreference } from '../lib/mark-store.js';
 
 const op = { from: 0, to: 32, at: 12 }, ed = { from: 810, to: 899 };
 const patch = (...changes) => editMarks({ cmd: 'editMarks', action: 'patch', changes });
 const change = (key, before, after) => ({ key, before, after });
 const wipe = (marks) => editMarks({ action: 'wipe', expected: JSON.stringify(marks) });
+const setPref = (field, key, value) => editPreference({ cmd: 'editPreference', field, key, value });
 
 function storage(t, marks = {}) {
   const previous = globalThis.chrome;
   const data = { marks, writes: 0 };
   const local = {
-    async get() { return { marks: structuredClone(data.marks) }; },
+    async get(defaults) {
+      const result = { ...defaults };
+      for (const key of Object.keys(result)) if (Object.hasOwn(data, key)) result[key] = structuredClone(data[key]);
+      return result;
+    },
     async set(next) {
       await new Promise((resolve) => setImmediate(resolve));
       data.writes++;
-      data.marks = structuredClone(next.marks);
+      Object.assign(data, structuredClone(next));
     },
   };
   globalThis.chrome = { storage: { local } };
@@ -89,4 +94,57 @@ test('存储失败不泄露底层异常，也不影响下一个请求', async (t
   assert.doesNotMatch(failed.error, /PRIVATE/);
   assert.equal(success.ok, true);
   assert.deepEqual(db.marks, { 'ep:2': { ed } });
+});
+
+test('多个页面并发禁用、启用和改系列名，各自仅变更指定视频', async (t) => {
+  const db = storage(t, { 'ep:1': { op } });
+  db.disabled = { 'ep:4': true, 'ep:5': true };
+  db.fpAliases = { av1: '旧系列', BV1ab: '已有系列' };
+  const results = await Promise.all([
+    setPref('disabled', 'v:bv1ab:p2', true),
+    setPref('disabled', 'v:bv1ab:p3', true),
+    setPref('disabled', 'ep:4', false),
+    setPref('disabled', 'cheese:ep:2', true),
+    setPref('disabled', 'cheese:ss:3:p1', true),
+    setPref('fpAliases', 'BV1Ab', '蜡笔小新 1'),
+    setPref('fpAliases', 'av2', '系列_2-A'),
+    setPref('fpAliases', 'av1', ''),
+  ]);
+  assert.deepEqual(results, [true, true, false, true, true, '蜡笔小新 1', '系列_2-A', ''].map((value) => ({ ok: true, value })));
+  assert.deepEqual(db.disabled, { 'ep:5': true, 'v:bv1ab:p2': true, 'v:bv1ab:p3': true, 'cheese:ep:2': true, 'cheese:ss:3:p1': true });
+  assert.deepEqual(db.fpAliases, { BV1ab: '已有系列', BV1Ab: '蜡笔小新 1', av2: '系列_2-A' });
+  assert.deepEqual(db.marks, { 'ep:1': { op } });
+});
+
+test('拒绝伪造字段、非法键、错误类型和损坏的设置表', async (t) => {
+  const db = storage(t);
+  for (const key of ['ss:7', 'ss:7@9', 'series:1', 'ugc:BV1', 'v:BV123:p1', 'v:av0:p1', 'ep:0', '__proto__', null]) {
+    assert.equal((await setPref('disabled', key, true)).ok, false);
+  }
+  for (const key of ['ep:1', 'BV1:p1', 'av0', 'av-9', 'constructor', '__proto__', ['BV1']]) {
+    assert.equal((await setPref('fpAliases', key, 'test')).ok, false);
+  }
+  for (const value of [0, null, true, ' x ', 'x/y', 'x'.repeat(33)]) {
+    assert.equal((await setPref('fpAliases', 'BV1', value)).ok, false);
+  }
+  assert.equal((await setPref('disabled', 'ep:1', 'false')).ok, false);
+  assert.equal((await setPref('marks', 'ep:1', true)).ok, false);
+  db.disabled = [];
+  db.fpAliases = null;
+  assert.equal((await setPref('disabled', 'ep:1', true)).ok, false);
+  assert.equal((await setPref('fpAliases', 'av1', 'a')).ok, false);
+  assert.equal(db.writes, 0);
+});
+
+test('设置写入失败后继续按顺序处理同一视频，清除不恢复旧值', async (t) => {
+  const db = storage(t);
+  t.mock.method(chrome.storage.local, 'set', async () => { throw new Error('PRIVATE'); }, { times: 1 });
+  const [failed, saved, removed] = await Promise.all([
+    setPref('disabled', 'ep:1', true), setPref('disabled', 'ep:2', true), setPref('disabled', 'ep:2', false),
+  ]);
+  assert.equal(failed.ok, false);
+  assert.doesNotMatch(failed.error, /PRIVATE/);
+  assert.equal(saved.ok && removed.ok, true);
+  assert.deepEqual(db.disabled, {});
+  assert.equal(db.writes, 2);
 });

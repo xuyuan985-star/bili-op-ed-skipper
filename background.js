@@ -1,6 +1,6 @@
 // background.js — MV3 Service Worker：按请求类型访问 B 站元数据接口，补注入内容脚本。
 import { fetchSkip, fetchVideoGroup } from './lib/bili-api.js';
-import { editMarks } from './lib/mark-store.js';
+import { editMarks, editPreference } from './lib/mark-store.js';
 import { loadEnding } from './lib/ending.js';
 import { loadPreview } from './lib/preview.js';
 import { fingerprintRequest } from './lib/fingerprint-store.js';
@@ -71,6 +71,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.cmd === 'editMarks') {
     editMarks(msg).then(sendResponse);
+    return true;
+  }
+
+  if (msg.cmd === 'editPreference') {
+    editPreference(msg).then(sendResponse);
     return true;
   }
 

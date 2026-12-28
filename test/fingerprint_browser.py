@@ -279,7 +279,8 @@ def check(pw, root, folder, kind, clips, args):
         else:
             playback(page, worker, kind, clips, args.discover, args.prefix_test)
         if sheets:
-            assert worker.evaluate('self.readSheets') == list(map(int, sheets)), '预览图读取次数或分 P 错误'
+            reads = worker.evaluate('self.readSheets')
+            assert reads == list(map(int, sheets)), f'预览图读取次数或分 P 错误，实际为 {reads}'
         assert not failures, failures
         page.close()
 

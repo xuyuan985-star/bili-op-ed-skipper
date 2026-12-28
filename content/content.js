@@ -17,6 +17,7 @@
   const timers = [];
   let settings = { ...SETTINGS_DEFAULTS };
   let marks = {}, disabledMap = {}, fpAliases = {};
+  const changingDisabled = new Set();
   let learning = null, learningTimer = 0;
   let ending = null, forceEnding = false;
   let route = null, media = null, info = {}, seriesKey = '';
@@ -96,7 +97,7 @@
   window.__BILI_OPED_DISPOSE__ = dispose;
 
   function disabled() {
-    return !!(media?.key && disabledMap[media.key]);
+    return !!(media?.key && (disabledMap[media.key] || changingDisabled.has(media.key)));
   }
 
   function legacyKey() {
@@ -165,7 +166,11 @@
     // 图集服务器暂时断线时，只在本集仍播放且开关有效的情况下补查一次。切 P 后不留定时任务。
     const retry = ending?.retryAt && Date.now() >= ending.retryAt;
     if (!active || (ending && !retry) || pending || video.seeking || video.paused || video.ended || video.readyState < 2) return;
-    const state = ending = { video, source: video.currentSrc, duration: total, hint: '正在对比同一投稿的片尾…' };
+    const state = ending = {
+      video, source: video.currentSrc, duration: total, hint: '正在对比同一投稿的片尾…',
+      segment: retry ? ending.segment : undefined,
+      differentTails: retry ? ending.differentTails : [],
+    };
     const ticket = sequence;
     const key = R.routeKey(route);
     render();
@@ -176,14 +181,19 @@
       if (!alive() || state !== ending || ticket !== sequence || R.routeKey(parseMedia(location.href)) !== key ||
           video !== getVideo() || video.currentSrc !== state.source || Math.abs(videoDuration(video) - total) > 0.25) return;
       const seg = response?.segment;
+      if (Array.isArray(response?.differentTails)) state.differentTails = response.differentTails;
       if (response?.ok && seg?.type === 'ed' && seg.to === info.duration && seg.from < total && seg.votes >= 1) {
         state.segment = { ...seg, to: total };
         state.hint = '已核对另外 ' + seg.votes + ' 个分 P 的片尾';
-      } else if (response?.retryable && !retry) {
+      } else if (state.segment && !response?.ok) {
+        state.hint = '仅核对到 1 个分 P，其他预览图暂不可用';
+      } else {
+        state.segment = undefined;
+        state.hint = response?.ok ? '未找到足够一致的分 P 片尾' : '片尾预览图暂不可用，可点重新识别';
+      }
+      if (response?.retryable && !retry) {
         state.retryAt = Date.now() + 30000;
         state.hint = '片尾预览图连接中断，播放中将自动重试一次';
-      } else {
-        state.hint = response?.ok ? '未找到足够一致的分 P 片尾' : '片尾预览图暂不可用，可点重新识别';
       }
       refresh();
     });
@@ -231,7 +241,8 @@
 
   function refresh() {
     segments = disabled() ? [] : R.selectSegments({
-      media, info, duration, settings, loading, peerEnding: ending?.segment, fingerprints: learning?.ranges, local: marks[media?.key], series: marks[seriesKey],
+      media, info, duration, settings, loading, peerEnding: ending?.segment, differentTails: ending?.differentTails,
+      fingerprints: learning?.ranges, local: marks[media?.key], series: marks[seriesKey],
     });
     render();
   }
@@ -313,17 +324,21 @@
     }
   }
 
+  function nextAction() {
+    const op = engine.active;
+    return op?.action === 'next' && ['player', 'button'].includes(op.via)
+      ? { key: media?.key, start: op.start } : null;
+  }
+
   function watchUrl() {
     if (href === location.href) return;
     href = location.href;
     const next = parseMedia(href);
     if (route && R.routeKey(next) === R.routeKey(route)) return;
-    const op = engine.active;
-    nextRequest = op?.action === 'next' && ['player', 'button'].includes(op.via)
-      ? { key: media?.key, start: op.start } : null;
+    nextRequest = nextAction() || (previous?.settleUntil ? nextRequest : null);
     // SPA 有时先改地址栏，旧视频仍在片尾。等换源、换节点或进度重置后再允许自动动作。
-    previous = route && boundVideo && boundVideo.currentTime > 1 && boundVideo.currentTime >= lastPosition - 0.5
-      ? { video: boundVideo, src: source, time: boundVideo.currentTime } : null;
+    previous = !previous?.settleUntil && route && boundVideo && boundVideo.currentTime > 1 && boundVideo.currentTime >= lastPosition - 0.5
+      ? { time: boundVideo.currentTime } : null;
     route = next;
     engine.reset();
     pending = null;
@@ -335,19 +350,25 @@
     return Number.isFinite(video?.duration) && video.duration > 0 ? video.duration : 0;
   }
 
-  function tick() {
+  function tick(metadata = false) {
     if (!alive()) return dispose();
     window.__BILI_OPED_PING__ = Date.now();
+    const oldRoute = route;
     watchUrl();
     const video = getVideo();
     if (video !== boundVideo || video?.currentSrc !== source) {
+      // 也可能先换源再更新地址。只在替换已有视频时等两轮巡检，同页切画质会自行恢复。
+      const sourceFirst = previous?.settleUntil || (!previous && oldRoute === route && boundVideo &&
+        (source || video !== boundVideo));
+      // 播放器已接收切集命令时，保留原有的 4 秒确认期限，不能把它当成切换画质。
+      if (sourceFirst) nextRequest ??= nextAction();
       if (boundVideo) {
         engine.cancel();
         pending = null;
       }
       boundVideo = video;
       source = video?.currentSrc;
-      previous = null;
+      previous = sourceFirst ? { settleUntil: performance.now() + 500 } : null;
       duration = videoDuration(video) || info.duration || 0;
       refresh();
     }
@@ -357,8 +378,15 @@
       return verifyNavigation(null, true);
     }
     lastPosition = video.currentTime;
-    if (previous && (previous.video !== video || source !== previous.src || video.currentTime < previous.time - 0.5)) {
+    if (previous?.settleUntil) {
+      if (!nextRequest && performance.now() >= previous.settleUntil) {
+        previous = null;
+        render();
+      }
+    } else if (previous && (metadata === true || video.currentTime < previous.time - 0.5)) {
+      // 原视频的迟到 seeked 不能单独证明已切集。
       previous = null;
+      render();
     }
     const total = videoDuration(video);
     if (total && Math.abs(total - duration) > 0.25) {
@@ -393,7 +421,7 @@
       if (!changes.marks && !changes.disabled && !changes.fpAliases && !changes.fpEpoch) return;
       if (changes.fpAliases) fpAliases = changes.fpAliases.newValue || {};
       if (changes.fpEpoch || changes.fpAliases) stopLearning(!changes.fpEpoch);
-      if (changes.marks) marks = changes.marks.newValue || {};
+      if (changes.marks) replaceMarks(changes.marks.newValue || {});
       if (changes.disabled) disabledMap = changes.disabled.newValue || {};
     } else return;
     refresh();
@@ -408,7 +436,7 @@
     const result = await lookup({ cmd: 'editMarks', action: 'patch', changes });
     if (alive()) {
       if (result.ok && marks === before) {
-        marks = result.marks;
+        replaceMarks(result.marks);
         refresh();
       }
       if (ticket === sequence) {
@@ -419,18 +447,13 @@
     return { ok: result.ok, error: result.error };
   }
 
-  function saveDisabled(value, message) {
-    const ticket = sequence;
-    chrome.storage.local.set({ disabled: value }, () => {
-      if (!alive()) return;
-      if (chrome.runtime.lastError) {
-        notify('保存失败，请检查扩展存储空间');
-        return;
-      }
-      disabledMap = value;
-      refresh();
-      if (ticket === sequence) notify(message);
-    });
+  function replaceMarks(next) {
+    // 匹配器在载入历史时会复制手动边界，清空或修改标记后必须重新构建。
+    if (learning && (!learning.historyKeys ||
+        learning.historyKeys.some(key => JSON.stringify(marks[key]) !== JSON.stringify(next[key])))) {
+      stopLearning();
+    }
+    marks = next;
   }
 
   function canEdit() {
@@ -507,14 +530,29 @@
     saveMarks({ [media.key]: { ...marks[legacyKey()] } }, '旧标记已复制到本集');
   }
 
-  function toggleDisabled() {
-    if (!canEdit()) return;
+  async function toggleDisabled() {
+    if (!canEdit()) return { ok: false, error: '请确认当前视频后重试' };
+    const key = media.key;
+    if (changingDisabled.has(key)) return { ok: false, error: '正在保存，请稍后再试' };
+    const ticket = sequence, before = disabledMap, off = !disabled();
+    // 在后台确认写入前先暂停动作，避免片尾临界处仍然跳转。
+    changingDisabled.add(key);
     engine.cancel();
-    const off = !disabled();
-    const next = { ...disabledMap };
-    if (off) next[media.key] = true;
-    else delete next[media.key];
-    saveDisabled(next, off ? '本视频已禁用 OP/ED 跳过' : '已恢复本视频的 OP/ED 跳过');
+    refresh();
+    const result = await lookup({ cmd: 'editPreference', field: 'disabled', key, value: off });
+    changingDisabled.delete(key);
+    if (alive()) {
+      if (result.ok && disabledMap === before) {
+        if (off) disabledMap[key] = true;
+        else delete disabledMap[key];
+      }
+      refresh();
+      if (ticket === sequence && key === media?.key) {
+        if (result.ok) notify(off ? '本视频已禁用 OP/ED 跳过' : '已恢复本视频的 OP/ED 跳过');
+        else notify(result.error || '保存失败，请重试');
+      }
+    }
+    return result;
   }
 
   function manualSkip(type) {
@@ -580,7 +618,7 @@
         result.then(respond);
         return true;
       }
-      case 'toggleDisabled': toggleDisabled(); break;
+      case 'toggleDisabled': toggleDisabled().then(respond); return true;
       case 'rescan':
         pending = null;
         engine.reset();
@@ -646,12 +684,7 @@
     for (const name of ['loadedmetadata', 'playing', 'timeupdate', 'seeked', 'durationchange']) {
       listen(document, name, (e) => {
         if (!(e.target instanceof HTMLVideoElement) || e.target !== getVideo()) return;
-        if (name === 'loadedmetadata' || name === 'seeked') {
-          // 续播事件可能早于轮询发现 pushState。先更新路由，再解除旧节点保护。
-          watchUrl();
-          previous = null;
-        }
-        tick();
+        tick(name === 'loadedmetadata');
       });
     }
     tick();

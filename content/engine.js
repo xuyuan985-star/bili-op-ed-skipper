@@ -4,6 +4,7 @@
 
   const signature = (seg) => [seg.type, seg.from, seg.to, seg.src].join('|');
   const inside = (seg, t) => t >= seg.from && t < seg.to - 0.3;
+  const due = (seg, t, settings) => t >= seg.from + Math.max(0, Number(settings?.delaySec) || 0);
   const actionFor = (seg, settings) =>
     seg.type === 'ed' && ['pause', 'next'].includes(settings.edAction) ? settings.edAction : 'seek';
 
@@ -77,7 +78,7 @@
           segments.some((seg) => signature(seg) === op.key) &&
           (!op.auto || (automatic(op.seg, settings) && actionFor(op.seg, settings) === op.action));
         if (!relevant) this.cancel();
-        else this.verify(op);
+        else this.verify(op, settings);
         return;
       }
       if (!video || suspended || video.ended || video.seeking || video.paused || video.readyState < 1 ||
@@ -90,7 +91,7 @@
           continue;
         }
         if (this.done.has(seg.type) || this.blocked.has(key) || !automatic(seg, settings)) continue;
-        if (video.currentTime < seg.from + Math.max(0, Number(settings.delaySec) || 0)) continue;
+        if (!due(seg, video.currentTime, settings)) continue;
         this.start(video, seg, actionFor(seg, settings), true);
         return;
       }
@@ -130,7 +131,7 @@
       }
     }
 
-    verify(op) {
+    verify(op, settings) {
       const { action, video, seg } = op;
       const elapsed = this.now() - op.start;
       if (action === 'next') {
@@ -153,6 +154,12 @@
       if (video.ended || (op.auto && video.paused)) return this.cancel();
       if (elapsed >= 2500) return this.cancel('播放器未确认操作，请手动重试');
       if (video.seeking || op.via !== 'player' || elapsed < 650) return;
+
+      // 等待播放器期间延迟可能被调高。放弃本次补跳，达到新起点后仍可正常触发。
+      if (op.auto && !due(seg, video.currentTime, settings)) {
+        this.active = null;
+        return;
+      }
 
       // 只有原进度仍在自然播放、播放器吞掉命令时才允许一次原生补跳。
       const delta = video.currentTime - op.origin;

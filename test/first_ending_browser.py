@@ -63,7 +63,8 @@ SETUP = """async ({bvid, duration, cids, sheets, mode}) => {
     if (url.origin === 'https://bimp.hdslb.com') {
       const cid = url.pathname.match(/^[/]videoshotpvhdboss[/]([0-9]+)_sample-0004[.]jpg$/)?.[1];
       if (!sheets[cid] || options.credentials !== 'omit') reject('unexpected JPEG ' + input);
-      if (mode === 'retry' && cid === '102' && audit.failures < 2) {
+      const failCid = mode === 'retry' ? '102' : mode === 'peer-retry' ? '103' : '';
+      if (cid === failCid && audit.failures < 2) {
         audit.failures++;
         throw new TypeError('temporary connection loss');
       }
@@ -117,11 +118,13 @@ def check(pw, root, folder, mode, extra):
         failures = []
         page.on('pageerror', lambda error: failures.append(str(error)))
         play(page, 2, video)
-        if mode == 'retry':
+        if mode in ('retry', 'peer-retry'):
             # 真实等待跨过退避期，确认播放不中断、失败结果不进入缓存、可用的参考图仍能复用。
             page.wait_for_timeout(2500)
             initial = snapshot(worker, page, 102)['state']
-            assert not initial['segments'] and '自动重试' in initial['hint'], initial
+            assert '自动重试' in initial['hint'], initial
+            sources = [s['src'] for s in initial['segments']]
+            assert sources == (['peerEndingHint'] if mode == 'peer-retry' else []), initial
             page.wait_for_timeout(15000)
             assert worker.evaluate('self.audit.failures') == 2
             page.wait_for_timeout(16000)
@@ -143,7 +146,7 @@ def check(pw, root, folder, mode, extra):
         expected = [] if mode == 'off' else CIDS
         assert not failures and not audit['errors'], (failures, audit)
         assert sorted(audit['images']) == expected, audit
-        expected_meta = sorted(expected + ([102] if mode == 'retry' else []))
+        expected_meta = sorted(expected + {'retry': [102], 'peer-retry': [103]}.get(mode, []))
         assert sorted(audit['metadata']) == expected_meta, audit
         assert not worker.evaluate("""async () => Object.keys(await chrome.storage.local.get(null))
           .filter(key => key.startsWith('fpClip:'))"""), '预览样本不能写入学习库'
@@ -153,7 +156,7 @@ def check(pw, root, folder, mode, extra):
         else:
             assert len(ed) == 1 and START <= ed[0]['from'] <= START + 11, state
             assert abs(ed[0]['to'] - DURATION) <= 1, ed
-        if mode in ('default', 'retry') and not extra:
+        if mode in ('default', 'retry', 'peer-retry') and not extra:
             assert ed[0]['src'] == 'peerEnding', ed
             assert len(calls) == 1 and START <= calls[0]['from'] <= START + 12, (calls, state)
             assert abs(calls[0]['to'] - (DURATION - 0.15)) <= 0.2, calls
@@ -169,7 +172,7 @@ def main():
     if not (root / 'manifest.json').is_file():
         parser.error(f'找不到 {root / "manifest.json"}')
     with sync_playwright() as pw:
-        for mode, extra in [('default', 0), ('default', 25), ('suggest', 0), ('off', 0), ('retry', 0)]:
+        for mode, extra in [('default', 0), ('default', 25), ('suggest', 0), ('off', 0), ('retry', 0), ('peer-retry', 0)]:
             with TemporaryDirectory() as tmp:
                 check(pw, root, Path(tmp), mode, extra)
 
